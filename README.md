@@ -1606,6 +1606,57 @@ keep the BF16 n-gram table out of memory. The resulting checkpoint, launch
 command and measurements are published as
 [`kirillbilchenko/Qwen4-35B-A3B-MXFP4-MxWave`](https://huggingface.co/kirillbilchenko/Qwen4-35B-A3B-MXFP4-MxWave).
 
+#### Derived Qwen4 variants: FP8 attention and the official FP8 n-gram table
+
+`mxwave-compose` derives a new checkpoint from an existing compressed-tensors
+checkpoint. Only shards that contain selected tensors are rewritten; the rest are
+hard-linked (or copied when hard links are unavailable), and each run writes a
+JSON report.
+
+`fp8-linears` converts selected source-precision passthrough linears to FP8 E4M3
+with one scale per output channel and dynamic per-token FP8 activations
+(`float-quantized`, served by vLLM's CUTLASS FP8 kernels). The `qwen4-attention`
+preset selects the layers read on every decode step: Gated DeltaNet
+`in_proj_qkv`, `in_proj_z` and `out_proj`, full-attention `q/k/v/o_proj`, and the
+shared experts, covering every member of vLLM's fused modules.
+
+```bash
+mxwave-compose fp8-linears \
+    --source-dir /path/to/Qwen4-35B-A3B-MXFP4 \
+    --output-dir /path/to/Qwen4-35B-A3B-MXFP4-FP8Attn \
+    --preset qwen4-attention
+```
+
+`donor-tensors` replaces selected tensors with byte-identical copies from a donor
+checkpoint and verifies every copied tensor's SHA-256. The `qwen4-fp8-ple` preset
+swaps the BF16 n-gram (PLE) table for the FP8 table in `Qwen/Qwen4-35B-A3B-FP8`
+and sets `text_config.ple_embedding_dtype` to `float8_e4m3fn`.
+
+```bash
+mxwave-compose donor-tensors \
+    --source-dir /path/to/Qwen4-35B-A3B-MXFP4-FP8Attn \
+    --donor-dir /path/to/Qwen4-35B-A3B-FP8 \
+    --output-dir /path/to/Qwen4-35B-A3B-MXFP4-FP8Attn-FP8PLE \
+    --preset qwen4-fp8-ple
+```
+
+On one DGX Spark with identical settings and MTP=1:
+
+| Checkpoint | Size | Single stream | 4 streams | GSM8K |
+|---|---:|---:|---:|---:|
+| `Qwen/Qwen4-35B-A3B-FP8` (official) | 60.2 GB | 43.3 tok/s | 151.3 tok/s | 96.36% |
+| MXFP4 experts | 66.3 GB | 51.2 tok/s | 158.6 tok/s | 96.29% |
+| + FP8 attention | 64.9 GB | ~61 tok/s | 178.7 tok/s | 95.60% |
+| + FP8 n-gram table | 44.5 GB | ~60 tok/s | 175.9 tok/s | 95.30% |
+
+The FP8 layers trade a small, single-run GSM8K difference for speed (paired
+McNemar p = 0.13 and 0.049 against the official FP8). The three checkpoints are
+published as
+[`Qwen4-35B-A3B-MXFP4-MxWave`](https://huggingface.co/kirillbilchenko/Qwen4-35B-A3B-MXFP4-MxWave),
+[`Qwen4-35B-A3B-MXFP4-FP8Attn-MxWave`](https://huggingface.co/kirillbilchenko/Qwen4-35B-A3B-MXFP4-FP8Attn-MxWave)
+and
+[`Qwen4-35B-A3B-MXFP4-FP8Attn-FP8PLE-MxWave`](https://huggingface.co/kirillbilchenko/Qwen4-35B-A3B-MXFP4-FP8Attn-FP8PLE-MxWave).
+
 ### Experimental precision budgets
 
 `mxwave-precision-budget` builds bounded semantic interventions on top of an
@@ -1823,6 +1874,8 @@ MxWave/
 │   ├── gguf_cli.py  Installed `mxwave-export-gguf` bridge command
 │   ├── adapters/    Architecture-specific runtime and expert-layout builders
 │   ├── mixed_precision.py Streaming MXFP4/FP8 checkpoint composition
+│   ├── compose.py   FP8 passthrough linears and byte-identical donor tensors
+│   ├── compose_cli.py Installed `mxwave-compose` command
 │   ├── precision_budget.py Semantic byte-budget candidate planning
 │   ├── qualification.py Whole-checkpoint verification + frozen evidence gates
 │   ├── qualification_cli.py Installed `mxwave-qualify` command

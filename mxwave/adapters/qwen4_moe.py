@@ -15,7 +15,33 @@ _TEXT_MODEL_TYPE = "qwen4_moe_text"
 # like the rest of the MTP module, and is excluded from the quantization targets.
 _MTP_STACK = "mtp.layers"
 
-__all__ = ["POLICY_NAME", "build_expert_layout", "matches"]
+_LAYER = r"model\.language_model\.layers\.\d+\."
+_MODULE_LAYER = r"(?:model\.)?language_model(?:\.model)?\.layers\.\d+\."
+_FP8_PROJECTIONS = (
+    r"linear_attn\.(?:in_proj_qkv|in_proj_z|out_proj)",
+    r"self_attn\.(?:q_proj|k_proj|v_proj|o_proj)",
+    r"mlp\.shared_expert\.(?:gate_proj|up_proj|down_proj)",
+)
+# Linear layers read on every decode step that FP8 can serve without custom
+# kernels. Every member of vLLM's fused qkv_proj, in_proj_qkvz and gate_up_proj
+# groups is included so each fused module has a single scheme. The LM head,
+# routers, QSA indexer, in_proj_a/b, hyper-connections and MTP stay BF16.
+FP8_LINEAR_WEIGHT_PATTERNS = tuple(rf"{_LAYER}{p}\.weight" for p in _FP8_PROJECTIONS)
+FP8_LINEAR_MODULE_PATTERNS = tuple(f"^{_MODULE_LAYER}{p}$" for p in _FP8_PROJECTIONS)
+# Qwen's official FP8 checkpoint stores the n-gram (PLE) table as 128 FP8 shards
+# plus one per-table scale; vLLM selects that layout from ple_embedding_dtype.
+PLE_TABLE_PATTERNS = (r".*\.ple\.ple_embedding\.ngram_embedding\..*",)
+PLE_FP8_TEXT_CONFIG = {"ple_embedding_dtype": "float8_e4m3fn"}
+
+__all__ = [
+    "FP8_LINEAR_MODULE_PATTERNS",
+    "FP8_LINEAR_WEIGHT_PATTERNS",
+    "PLE_FP8_TEXT_CONFIG",
+    "PLE_TABLE_PATTERNS",
+    "POLICY_NAME",
+    "build_expert_layout",
+    "matches",
+]
 
 
 def matches(config: Mapping[str, object]) -> bool:

@@ -1,0 +1,183 @@
+"""Tests for deriving checkpoints with FP8 linears and donor tensors."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import pytest
+import torch
+from safetensors import safe_open
+from safetensors.torch import save_file
+
+from mxwave.adapters import qwen4_moe
+from mxwave.compose import (
+    FP8_LINEAR_GROUP_NAME,
+    compose_donor_tensors,
+    compose_fp8_linears,
+    quantize_fp8_channelwise,
+)
+from mxwave.compose_cli import main
+
+PREFIX = "model.language_model.layers.0"
+QKV = f"{PREFIX}.linear_attn.in_proj_qkv"
+Z = f"{PREFIX}.linear_attn.in_proj_z"
+INDEXER = f"{PREFIX}.self_attn.indexer.index_qk_proj"
+PLE = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+
+
+def _write_checkpoint(root: Path) -> None:
+    root.mkdir()
+    generator = torch.Generator().manual_seed(0)
+    shard_a = {
+        f"{QKV}.weight": torch.randn(64, 32, generator=generator).to(torch.bfloat16),
+        f"{Z}.weight": torch.randn(32, 32, generator=generator).to(torch.bfloat16),
+        f"{INDEXER}.weight": torch.randn(16, 32, generator=generator).to(torch.bfloat16),
+    }
+    shard_b = {
+        f"{PLE}.shard_0.weight": torch.randn(8, 4, generator=generator).to(torch.bfloat16),
+        f"{PLE}.shard_1.weight": torch.randn(8, 4, generator=generator).to(torch.bfloat16),
+    }
+    shard_c = {"lm_head.weight": torch.randn(8, 32, generator=generator).to(torch.bfloat16)}
+    weight_map: dict[str, str] = {}
+    for name, tensors in (("model-a.safetensors", shard_a), ("model-b.safetensors", shard_b),
+                          ("model-c.safetensors", shard_c)):
+        save_file(tensors, str(root / name))
+        weight_map.update(dict.fromkeys(tensors, name))
+    total = sum(t.numel() * 2 for s in (shard_a, shard_b, shard_c) for t in s.values())
+    (root / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": total}, "weight_map": weight_map})
+    )
+    (root / "config.json").write_text(json.dumps({
+        "model_type": "qwen4_moe",
+        "text_config": {"model_type": "qwen4_moe_text"},
+        "quantization_config": {
+            "quant_method": "compressed-tensors",
+            "format": "mxfp4-pack-quantized",
+            "config_groups": {"group_0": {"targets": ["re:.*experts.*"]}},
+            "ignore": ["lm_head", QKV, Z, INDEXER],
+        },
+    }))
+    (root / "tokenizer_config.json").write_text("{}")
+
+
+def _write_donor(root: Path) -> dict[str, torch.Tensor]:
+    root.mkdir()
+    generator = torch.Generator().manual_seed(1)
+    tensors = {
+        f"{PLE}.shard_0.weight": torch.randn(8, 4, generator=generator).to(torch.float8_e4m3fn),
+        f"{PLE}.shard_1.weight": torch.randn(8, 4, generator=generator).to(torch.float8_e4m3fn),
+        f"{PLE}.weight_scale": torch.tensor([0.5], dtype=torch.bfloat16),
+        "unrelated.weight": torch.zeros(2, 2, dtype=torch.bfloat16),
+    }
+    save_file(tensors, str(root / "donor.safetensors"))
+    (root / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(tensors, "donor.safetensors")})
+    )
+    return tensors
+
+
+def _read(root: Path, name: str) -> torch.Tensor:
+    index = json.loads((root / "model.safetensors.index.json").read_text())
+    with safe_open(str(root / index["weight_map"][name]), "pt") as handle:
+        return handle.get_tensor(name)
+
+
+def test_quantize_fp8_channelwise_reconstructs_rows() -> None:
+    weight = torch.randn(32, 64).to(torch.bfloat16)
+    quantized, scale, sqnr = quantize_fp8_channelwise(weight)
+    assert quantized.dtype == torch.float8_e4m3fn
+    assert scale.shape == (32, 1) and scale.dtype == torch.bfloat16
+    assert 25.0 < sqnr < math.inf
+    with pytest.raises(ValueError, match="two-dimensional"):
+        quantize_fp8_channelwise(torch.zeros(2, 2, 2))
+
+
+def test_fp8_linears_rewrites_only_selected_shards(tmp_path: Path) -> None:
+    source, output = tmp_path / "src", tmp_path / "out"
+    _write_checkpoint(source)
+    report = compose_fp8_linears(
+        source, output, qwen4_moe.FP8_LINEAR_WEIGHT_PATTERNS, qwen4_moe.FP8_LINEAR_MODULE_PATTERNS
+    )
+
+    assert report["fp8_tensors"] == 2
+    assert report["rewritten_shards"] == ["model-a.safetensors"]
+    assert _read(output, f"{QKV}.weight").dtype == torch.float8_e4m3fn
+    assert _read(output, f"{QKV}.weight_scale").shape == (64, 1)
+    assert _read(output, f"{INDEXER}.weight").dtype == torch.bfloat16
+    for untouched in ("model-b.safetensors", "model-c.safetensors"):
+        assert (output / untouched).read_bytes() == (source / untouched).read_bytes()
+    assert (output / "tokenizer_config.json").exists()
+
+    quantization = json.loads((output / "config.json").read_text())["quantization_config"]
+    assert quantization["format"] == "mixed-precision"
+    assert quantization["config_groups"]["group_0"]["format"] == "mxfp4-pack-quantized"
+    group = quantization["config_groups"][FP8_LINEAR_GROUP_NAME]
+    assert group["weights"]["strategy"] == "channel"
+    assert group["input_activations"]["dynamic"] is True
+    assert set(quantization["ignore"]) == {"lm_head", INDEXER}
+
+    index = json.loads((output / "model.safetensors.index.json").read_text())
+    source_index = json.loads((source / "model.safetensors.index.json").read_text())
+    assert index["metadata"]["total_size"] == source_index["metadata"]["total_size"] + report["size_delta_bytes"]
+    assert report["size_delta_bytes"] < 0
+    assert json.loads((output / "mxwave-fp8-linears.json").read_text())["sqnr_db_min"] > 25.0
+
+
+def test_fp8_linears_rejects_already_quantized_or_unmatched_modules(tmp_path: Path) -> None:
+    source = tmp_path / "src"
+    _write_checkpoint(source)
+    config = json.loads((source / "config.json").read_text())
+    config["quantization_config"]["ignore"].remove(QKV)
+    (source / "config.json").write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="not a source-precision passthrough"):
+        compose_fp8_linears(source, tmp_path / "out1", qwen4_moe.FP8_LINEAR_WEIGHT_PATTERNS,
+                            qwen4_moe.FP8_LINEAR_MODULE_PATTERNS)
+    with pytest.raises(ValueError, match="No module pattern matches"):
+        compose_fp8_linears(source, tmp_path / "out2", (rf"{Z}\.weight",), (r"^nothing$",))
+    with pytest.raises(ValueError, match="No tensors matched"):
+        compose_fp8_linears(source, tmp_path / "out3", (r"missing\.weight",), (r".*",))
+
+
+def test_fp8_linears_refuses_a_non_empty_output(tmp_path: Path) -> None:
+    source, output = tmp_path / "src", tmp_path / "out"
+    _write_checkpoint(source)
+    output.mkdir()
+    (output / "existing").write_text("x")
+    with pytest.raises(FileExistsError, match="not empty"):
+        compose_fp8_linears(source, output, qwen4_moe.FP8_LINEAR_WEIGHT_PATTERNS,
+                            qwen4_moe.FP8_LINEAR_MODULE_PATTERNS)
+
+
+def test_donor_tensors_copy_is_byte_identical(tmp_path: Path) -> None:
+    source, donor, output = tmp_path / "src", tmp_path / "donor", tmp_path / "out"
+    _write_checkpoint(source)
+    donor_tensors = _write_donor(donor)
+    report = compose_donor_tensors(
+        source, donor, output, qwen4_moe.PLE_TABLE_PATTERNS,
+        text_config_overrides=qwen4_moe.PLE_FP8_TEXT_CONFIG,
+    )
+
+    assert report["removed_tensors"] == 2 and report["added_tensors"] == 3
+    for name in (f"{PLE}.shard_0.weight", f"{PLE}.shard_1.weight", f"{PLE}.weight_scale"):
+        assert torch.equal(_read(output, name).view(torch.uint8), donor_tensors[name].view(torch.uint8))
+    index = json.loads((output / "model.safetensors.index.json").read_text())
+    assert "unrelated.weight" not in index["weight_map"]
+    assert not (output / "model-b.safetensors").exists()
+    assert (output / "model-a.safetensors").read_bytes() == (source / "model-a.safetensors").read_bytes()
+    config = json.loads((output / "config.json").read_text())
+    assert config["text_config"]["ple_embedding_dtype"] == "float8_e4m3fn"
+
+
+def test_cli_runs_both_presets(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    source, donor = tmp_path / "src", tmp_path / "donor"
+    _write_checkpoint(source)
+    _write_donor(donor)
+    assert main(["fp8-linears", "--source-dir", str(source), "--output-dir", str(tmp_path / "fp8"),
+                 "--preset", "qwen4-attention"]) == 0
+    assert json.loads(capsys.readouterr().out)["fp8_tensors"] == 2
+    assert main(["donor-tensors", "--source-dir", str(tmp_path / "fp8"), "--donor-dir", str(donor),
+                 "--output-dir", str(tmp_path / "both"), "--preset", "qwen4-fp8-ple"]) == 0
+    assert json.loads(capsys.readouterr().out)["added_tensors"] == 3
+    assert main(["fp8-linears", "--source-dir", str(source), "--output-dir", str(tmp_path / "x")]) == 2
