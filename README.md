@@ -1517,9 +1517,9 @@ required weight, and fail closed when an architecture is unknown or incomplete.
 banks. The engine consumes a model-independent layout IR, processes direct
 expert/row slices under a host-memory cap, and preserves every non-target tensor
 exactly. Architecture-specific config checks, tensor mapping, and runtime module
-selectors are isolated in adapters. The first verified adapter covers the
-Qwen3.5-MoE layout used by `nex-agi/Nex-N2.5-mini`; unknown or incomplete
-architectures fail closed.
+selectors are isolated in adapters. Verified adapters cover the Qwen3.5-MoE
+layout used by `nex-agi/Nex-N2.5-mini` and the Qwen4-MoE layout used by
+`Qwen/Qwen4-35B-A3B`; unknown or incomplete architectures fail closed.
 
 Inspect the complete plan before writing an artifact:
 
@@ -1572,6 +1572,39 @@ The historical Nex-N2.5-mini preflight converted 30,720 logical expert matrices 
 forwards passed. These results establish bounded emission and runtime
 compatibility; they are not a claim that RTN or unweighted MSE improves model
 quality.
+
+#### Qwen4-MoE
+
+The `qwen4-moe-routed-experts` adapter is selected automatically for
+`Qwen4MoeForConditionalGeneration` checkpoints. Qwen4-MoE stores routed experts
+in the same fused `gate_up_proj` / `down_proj` banks as Qwen3.5-MoE, with gate
+rows first. Only the 40 decoder layers' routed experts are targeted. The MTP
+head carries its own fused expert bank; the adapter keeps it in source
+precision, and any other unclassified expert stack is still rejected. Shared
+experts, attention, Gated DeltaNet, hyper-connections, the n-gram (PLE) table,
+the vision tower, embeddings and the output head remain passthrough.
+
+```bash
+mxwave-quantize-experts \
+    --model-dir /path/to/Qwen4-35B-A3B \
+    --output-dir /path/to/output \
+    --method mse \
+    --scale-percentile 99.5 \
+    --mse-clip-depth 4 \
+    --tensor-row-chunk-size 2048 \
+    --host-tensor-cap-mib 1024 \
+    --source-repository Qwen/Qwen4-35B-A3B \
+    --source-revision 849378c8db0d4537b7c6731738147378729d8920 \
+    --verify-sqnr
+```
+
+On one DGX Spark this converted 30,720 logical expert matrices in about eight
+minutes, with a mean expert SQNR of 18.90 dB. The 66.3 GB output loads in the
+`vllm/vllm-openai:qwen4` image with `MarlinExperts`. Qwen4 needs
+`--kv-cache-dtype fp8` on GB10 and `--engram-config '{"disk_offload":true}'` to
+keep the BF16 n-gram table out of memory. The resulting checkpoint, launch
+command and measurements are published as
+[`kirillbilchenko/Qwen4-35B-A3B-MXFP4-MxWave`](https://huggingface.co/kirillbilchenko/Qwen4-35B-A3B-MXFP4-MxWave).
 
 ### Experimental precision budgets
 
