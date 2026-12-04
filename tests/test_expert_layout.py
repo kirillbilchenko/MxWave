@@ -242,3 +242,58 @@ def test_expert_ir_accepts_adapter_defined_bank_and_projection_names() -> None:
 
     assert list(layout.iter_logical_matrices()) == [matrix]
     assert layout.summary()["logical_matrices"] == 1
+
+
+def _qwen4_config(**dimensions: int) -> dict[str, object]:
+    config = _config(**dimensions)
+    config["architectures"] = ["Qwen4MoeForConditionalGeneration"]
+    config["model_type"] = "qwen4_moe"
+    text_config = config["text_config"]
+    assert isinstance(text_config, dict)
+    text_config["model_type"] = "qwen4_moe_text"
+    return config
+
+
+def _mtp_infos(*, num_experts: int = 4, hidden_size: int = 64, intermediate: int = 32) -> list[
+    TensorInfo
+]:
+    return [
+        _info("mtp.layers.0.mlp.experts.gate_up_proj", (num_experts, intermediate * 2, hidden_size)),
+        _info("mtp.layers.0.mlp.experts.down_proj", (num_experts, hidden_size, intermediate)),
+    ]
+
+
+def test_qwen4_layout_keeps_mtp_experts_unquantized() -> None:
+    from mxwave.adapters import qwen4_moe
+
+    dimensions = {"num_layers": 2, "num_experts": 4, "hidden_size": 64, "intermediate_size": 32}
+    config = _qwen4_config(**dimensions)
+    infos = [*_bank_infos(**dimensions), *_mtp_infos()]
+
+    layout = resolve_expert_layout(config, infos)
+
+    assert qwen4_moe.matches(config)
+    assert not matches(config)
+    assert layout.policy_name == qwen4_moe.POLICY_NAME
+    assert layout.architecture == "qwen4_moe_text"
+    assert len(layout.matrices) == 2 * 4 * 3
+    assert all(not bank.source_name.startswith("mtp.") for bank in layout.banks)
+    assert r"re:.*mtp.*" in layout.ignored_patterns
+    assert r"re:.*visual.*" in layout.ignored_patterns
+
+
+def test_qwen4_layout_rejects_an_unclassified_additional_stack() -> None:
+    dimensions = {"num_layers": 2, "num_experts": 4, "hidden_size": 64, "intermediate_size": 32}
+    infos = [
+        *_bank_infos(**dimensions),
+        _info("draft.layers.0.mlp.experts.gate_up_proj", (4, 64, 64)),
+    ]
+    with pytest.raises(ValueError, match="additional fused expert stacks"):
+        resolve_expert_layout(_qwen4_config(**dimensions), infos)
+
+
+def test_qwen3_5_layout_still_rejects_an_mtp_expert_stack() -> None:
+    dimensions = {"num_layers": 2, "num_experts": 4, "hidden_size": 64, "intermediate_size": 32}
+    infos = [*_bank_infos(**dimensions), *_mtp_infos()]
+    with pytest.raises(ValueError, match="additional fused expert stacks"):
+        build_expert_layout(_config(**dimensions), infos)
