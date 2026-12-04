@@ -25,7 +25,7 @@ _BANK_PATTERN = re.compile(
     r"(?P<kind>gate_up_proj|down_proj)$"
 )
 
-__all__ = ["POLICY_NAME", "build_expert_layout", "matches"]
+__all__ = ["POLICY_NAME", "build_expert_layout", "build_fused_expert_layout", "matches"]
 
 
 def matches(config: Mapping[str, object]) -> bool:
@@ -75,6 +75,30 @@ def build_expert_layout(
     """
     if not matches(config):
         raise ValueError("Qwen3.5-MoE adapter received an incompatible model config")
+    return build_fused_expert_layout(
+        config,
+        tensor_infos,
+        architecture=_TEXT_MODEL_TYPE,
+        policy_name=POLICY_NAME,
+        ignored_patterns=(r"re:.*mtp.*", r"re:.*hyper.*"),
+    )
+
+
+def build_fused_expert_layout(
+    config: Mapping[str, object],
+    tensor_infos: Iterable[TensorInfo],
+    *,
+    architecture: str,
+    policy_name: str,
+    ignored_patterns: tuple[str, ...],
+    unquantized_stacks: frozenset[str] = frozenset(),
+) -> ExpertQuantizationLayout:
+    """Build a fused ``gate_up_proj``/``down_proj`` layout for a validated family.
+
+    Callers must validate the model config first.  ``unquantized_stacks`` names
+    additional fused expert stacks, such as an MTP head, that are deliberately
+    left in their source precision; any other extra stack is rejected.
+    """
     text_config = _text_config(config)
     num_layers = _positive_int(text_config, "num_hidden_layers")
     num_experts = _positive_int(text_config, "num_experts")
@@ -82,7 +106,7 @@ def build_expert_layout(
     intermediate_size = _positive_int(text_config, "moe_intermediate_size")
     if hidden_size % BLOCK_SIZE or intermediate_size % BLOCK_SIZE:
         raise ValueError(
-            "Qwen3.5-MoE expert widths must be divisible by "
+            "Fused-MoE expert widths must be divisible by "
             f"MXFP4 block size {BLOCK_SIZE}"
         )
 
@@ -101,7 +125,7 @@ def build_expert_layout(
         stack_banks = banks_by_stack[match.group("stack")]
         if key in stack_banks:
             raise ValueError(
-                f"Qwen3.5-MoE stack {match.group('stack')!r} repeats expert bank {key}"
+                f"Fused-MoE stack {match.group('stack')!r} repeats expert bank {key}"
             )
         stack_banks[key] = info
 
@@ -116,18 +140,18 @@ def build_expert_layout(
     if len(matching_stacks) != 1:
         observed = {stack: len(banks) for stack, banks in sorted(banks_by_stack.items())}
         raise ValueError(
-            "Qwen3.5-MoE adapter requires exactly one complete decoder expert stack; "
+            "Fused-MoE adapter requires exactly one complete decoder expert stack; "
             f"matching={matching_stacks}, observed_bank_counts={observed}"
         )
     stack_prefix = matching_stacks[0]
     additional_stacks = {
         stack: len(banks)
         for stack, banks in sorted(banks_by_stack.items())
-        if stack != stack_prefix and banks
+        if stack != stack_prefix and banks and stack not in unquantized_stacks
     }
     if additional_stacks:
         raise ValueError(
-            "Qwen3.5-MoE adapter found additional fused expert stacks that require "
+            "Fused-MoE adapter found additional fused expert stacks that require "
             f"explicit classification: {additional_stacks}"
         )
 
@@ -207,12 +231,12 @@ def build_expert_layout(
         r"\.(?:gate_proj|up_proj|down_proj)$"
     )
     return ExpertQuantizationLayout(
-        architecture=_TEXT_MODEL_TYPE,
-        policy_name=POLICY_NAME,
+        architecture=architecture,
+        policy_name=policy_name,
         banks=tuple(banks),
         matrices=tuple(matrices),
         target_patterns=(target_pattern,),
-        ignored_patterns=(r"re:.*mtp.*", r"re:.*hyper.*"),
+        ignored_patterns=ignored_patterns,
         metadata=(
             ("stack_prefix", stack_prefix),
             ("num_layers", num_layers),
