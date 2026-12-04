@@ -57,6 +57,36 @@ def _read_json(path: Path) -> dict[str, Any]:
     return value
 
 
+def _validated_weight_map(model_dir: Path, raw: object) -> dict[str, str]:
+    """Return an index weight map whose shard names are plain files inside ``model_dir``.
+
+    Index files may come from downloaded checkpoints, so every shard name must be
+    a bare ``*.safetensors`` filename that resolves to a regular file in the
+    checkpoint directory; path separators, ``..`` and escaping symlinks are rejected.
+    """
+    if not isinstance(raw, dict) or not raw:
+        raise TypeError(f"{model_dir / INDEX_FILENAME} has no weight_map")
+    root = model_dir.resolve()
+    checked: dict[str, bool] = {}
+    weight_map: dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise TypeError(f"{model_dir / INDEX_FILENAME} has a non-string weight_map entry")
+        if value not in checked:
+            path = model_dir / value
+            checked[value] = (
+                Path(value).name == value
+                and value not in (".", "..")
+                and value.endswith(".safetensors")
+                and path.resolve().parent == root
+                and path.resolve().is_file()
+            )
+        if not checked[value]:
+            raise ValueError(f"Unsafe or missing shard name in {model_dir / INDEX_FILENAME}: {value!r}")
+        weight_map[key] = value
+    return weight_map
+
+
 def _load_checkpoint(model_dir: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, str]]:
     """Return config, index and weight map of a sharded compressed-tensors checkpoint."""
     config = _read_json(model_dir / "config.json")
@@ -64,10 +94,15 @@ def _load_checkpoint(model_dir: Path) -> tuple[dict[str, Any], dict[str, Any], d
     if not isinstance(quantization, dict) or quantization.get("quant_method") != "compressed-tensors":
         raise ValueError(f"{model_dir} is not a compressed-tensors checkpoint")
     index = _read_json(model_dir / INDEX_FILENAME)
-    weight_map = index.get("weight_map")
-    if not isinstance(weight_map, dict) or not weight_map:
-        raise ValueError(f"{model_dir / INDEX_FILENAME} has no weight_map")
-    return config, index, {str(k): str(v) for k, v in weight_map.items()}
+    return config, index, _validated_weight_map(model_dir, index.get("weight_map"))
+
+
+def _reject_external_symlinks(path: Path, root: Path) -> None:
+    """Refuse symlinks that resolve outside ``root``, so no outside file is copied."""
+    candidates = [path, *path.rglob("*")] if path.is_dir() and not path.is_symlink() else [path]
+    for candidate in candidates:
+        if candidate.is_symlink() and not candidate.resolve().is_relative_to(root):
+            raise ValueError(f"Refusing to copy {candidate}: its symlink target is outside {root}")
 
 
 def _select(names: Sequence[str], patterns: Sequence[str]) -> list[str]:
@@ -79,9 +114,14 @@ def _select(names: Sequence[str], patterns: Sequence[str]) -> list[str]:
 
 def _prepare_output(source_dir: Path, output_dir: Path, rewritten: set[str]) -> None:
     """Link untouched shards and copy every non-weight asset into ``output_dir``."""
-    for item in sorted(source_dir.iterdir()):
-        if item.name.startswith(".") or item.name in (INDEX_FILENAME, "config.json"):
-            continue
+    root = source_dir.resolve()
+    items = [
+        item for item in sorted(source_dir.iterdir())
+        if not item.name.startswith(".") and item.name not in (INDEX_FILENAME, "config.json")
+    ]
+    for item in items:
+        _reject_external_symlinks(item, root)
+    for item in items:
         target = output_dir / item.name
         if item.is_dir():
             shutil.copytree(item, target)
@@ -258,11 +298,9 @@ def compose_donor_tensors(
     source, donor, output = Path(source_dir), Path(donor_dir), Path(output_dir)
     _require_empty_output(source, output)
     config, index, weight_map = _load_checkpoint(source)
-    donor_map = _read_json(donor / INDEX_FILENAME).get("weight_map")
-    if not isinstance(donor_map, dict):
-        raise TypeError(f"{donor / INDEX_FILENAME} has no weight_map")
+    donor_map = _validated_weight_map(donor, _read_json(donor / INDEX_FILENAME).get("weight_map"))
     removed = _select(list(weight_map), tensor_patterns)
-    added = _select([str(k) for k in donor_map], tensor_patterns)
+    added = _select(list(donor_map), tensor_patterns)
     if not removed or not added:
         raise ValueError(f"Selection matched {len(removed)} source and {len(added)} donor tensors")
 

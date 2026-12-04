@@ -181,3 +181,37 @@ def test_cli_runs_both_presets(tmp_path: Path, capsys: pytest.CaptureFixture[str
                  "--output-dir", str(tmp_path / "both"), "--preset", "qwen4-fp8-ple"]) == 0
     assert json.loads(capsys.readouterr().out)["added_tensors"] == 3
     assert main(["fp8-linears", "--source-dir", str(source), "--output-dir", str(tmp_path / "x")]) == 2
+
+
+@pytest.mark.parametrize("shard_name", ["../model-a.safetensors", "sub/model-a.safetensors", "missing.safetensors"])
+def test_unsafe_or_missing_shard_names_are_rejected(tmp_path: Path, shard_name: str) -> None:
+    source = tmp_path / "src"
+    _write_checkpoint(source)
+    index = json.loads((source / "model.safetensors.index.json").read_text())
+    index["weight_map"][f"{QKV}.weight"] = shard_name
+    (source / "model.safetensors.index.json").write_text(json.dumps(index))
+    with pytest.raises(ValueError, match="Unsafe or missing shard name"):
+        compose_fp8_linears(source, tmp_path / "out", qwen4_moe.FP8_LINEAR_WEIGHT_PATTERNS,
+                            qwen4_moe.FP8_LINEAR_MODULE_PATTERNS)
+
+
+def test_symlinks_escaping_the_source_are_refused(tmp_path: Path) -> None:
+    source = tmp_path / "src"
+    _write_checkpoint(source)
+    secret = tmp_path / "secret.txt"
+    secret.write_text("private")
+    (source / "notes.txt").symlink_to(secret)
+    output = tmp_path / "out"
+    with pytest.raises(ValueError, match="symlink target is outside"):
+        compose_fp8_linears(source, output, qwen4_moe.FP8_LINEAR_WEIGHT_PATTERNS,
+                            qwen4_moe.FP8_LINEAR_MODULE_PATTERNS)
+    assert not (output / "notes.txt").exists()
+
+
+def test_symlinks_inside_the_source_are_allowed(tmp_path: Path) -> None:
+    source = tmp_path / "src"
+    _write_checkpoint(source)
+    (source / "tokenizer_alias.json").symlink_to(source / "tokenizer_config.json")
+    compose_fp8_linears(source, tmp_path / "out", qwen4_moe.FP8_LINEAR_WEIGHT_PATTERNS,
+                        qwen4_moe.FP8_LINEAR_MODULE_PATTERNS)
+    assert (tmp_path / "out" / "tokenizer_alias.json").read_text() == "{}"
