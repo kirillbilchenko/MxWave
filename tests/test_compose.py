@@ -221,6 +221,15 @@ def test_symlinks_inside_the_source_are_allowed(tmp_path: Path) -> None:
     assert (tmp_path / "out" / "tokenizer_alias.json").read_text() == "{}"
 
 
+def test_fp8_quantization_uses_the_stored_bf16_scale() -> None:
+    """The reported SQNR is what the stored (BF16) scales reconstruct."""
+    weight = torch.randn(256, 512, generator=torch.Generator().manual_seed(4)) * 0.02
+    quantized, scale, sqnr = quantize_fp8_channelwise(weight.to(torch.bfloat16))
+    values = weight.to(torch.bfloat16).float()
+    noise = values - quantized.float() * scale.float()
+    assert sqnr == pytest.approx(10 * math.log10(values.pow(2).sum() / noise.pow(2).sum()), abs=1e-3)
+
+
 def test_chunked_fp8_quantization_matches_single_pass() -> None:
     weight = torch.randn(37, 64).to(torch.bfloat16)
     whole = quantize_fp8_channelwise(weight, chunk_rows=1024)

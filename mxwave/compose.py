@@ -189,10 +189,15 @@ def quantize_fp8_channelwise(
     for start in range(0, rows, chunk_rows):
         stop = min(start + chunk_rows, rows)
         values = weight[start:stop].to(torch.float32)
-        chunk_scale = (values.abs().amax(dim=1, keepdim=True) / _FP8_MAX).clamp(
-            min=torch.finfo(torch.float32).tiny
+        # Scales are stored as BF16: quantize against the rounded scale, otherwise
+        # each row carries the scale's rounding error (up to 0.4%) as a gain error.
+        chunk_scale = (
+            (values.abs().amax(dim=1, keepdim=True) / _FP8_MAX)
+            .clamp(min=torch.finfo(torch.bfloat16).tiny)
+            .to(torch.bfloat16)
+            .to(torch.float32)
         )
-        chunk = (values / chunk_scale).clamp_(-_FP8_MAX, _FP8_MAX).to(torch.float8_e4m3fn)
+        chunk =(values / chunk_scale).clamp_(-_FP8_MAX, _FP8_MAX).to(torch.float8_e4m3fn)
         signal += float(values.pow(2).sum())
         noise += float((values - chunk.to(torch.float32) * chunk_scale).pow(2).sum())
         quantized[start:stop] = chunk
