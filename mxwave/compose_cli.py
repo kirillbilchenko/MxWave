@@ -9,11 +9,15 @@ from collections.abc import Sequence
 from typing import Any
 
 from .adapters import qwen4_moe
-from .compose import compose_donor_tensors, compose_fp8_linears
+from .compose import compose_donor_tensors, compose_fp8_linears, compose_mxfp4_experts
 
 FP8_PRESETS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "qwen4-attention": (qwen4_moe.FP8_LINEAR_WEIGHT_PATTERNS, qwen4_moe.FP8_LINEAR_MODULE_PATTERNS),
     "qwen4-lm-head": (qwen4_moe.FP8_LM_HEAD_WEIGHT_PATTERNS, qwen4_moe.FP8_LM_HEAD_MODULE_PATTERNS),
+    "qwen4-mtp-attention": (qwen4_moe.FP8_MTP_WEIGHT_PATTERNS, qwen4_moe.FP8_MTP_MODULE_PATTERNS),
+}
+MXFP4_PRESETS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "qwen4-mtp-experts": (qwen4_moe.MTP_EXPERT_BANK_PATTERNS, qwen4_moe.MTP_EXPERT_TARGET_PATTERNS),
 }
 DONOR_PRESETS: dict[str, tuple[tuple[str, ...], dict[str, Any]]] = {
     "qwen4-fp8-ple": (qwen4_moe.PLE_TABLE_PATTERNS, qwen4_moe.PLE_FP8_TEXT_CONFIG),
@@ -50,6 +54,19 @@ def build_parser() -> argparse.ArgumentParser:
     fp8.add_argument("--module-pattern", action="append", default=[],
                      help="Module regex written to the config group (repeatable)")
 
+    mx = sub.add_parser(
+        "mxfp4-experts",
+        help="Convert selected source-precision fused expert banks to per-expert MXFP4",
+    )
+    mx.add_argument("--source-dir", required=True, help="Existing compressed-tensors checkpoint")
+    mx.add_argument("--output-dir", required=True, help="New, empty output directory")
+    mx.add_argument("--preset", choices=sorted(MXFP4_PRESETS), help="Built-in bank selection")
+    mx.add_argument("--bank-pattern", action="append", default=[],
+                    help="Full-name regex selecting fused expert banks (repeatable)")
+    mx.add_argument("--target-pattern", action="append", default=[],
+                    help="Module regex written to the config group (repeatable)")
+    mx.add_argument("--device", default="cpu", help="Device for the MSE scale search")
+
     donor = sub.add_parser(
         "donor-tensors",
         help="Replace selected tensors with byte-identical tensors from a donor checkpoint",
@@ -78,6 +95,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         report = compose_fp8_linears(args.source_dir, args.output_dir, weights, modules)
         report.pop("per_tensor_sqnr_db")
+    elif args.command == "mxfp4-experts":
+        banks, targets = MXFP4_PRESETS[args.preset] if args.preset else ((), ())
+        banks = (*banks, *args.bank_pattern)
+        targets = (*targets, *args.target_pattern)
+        if not banks or not targets:
+            print("mxfp4-experts needs --preset or both --bank-pattern and --target-pattern",
+                  file=sys.stderr)
+            return 2
+        report = compose_mxfp4_experts(
+            args.source_dir, args.output_dir, banks, targets, device=args.device
+        )
+        report.pop("per_matrix_sqnr_db")
     else:
         patterns, overrides = DONOR_PRESETS[args.preset] if args.preset else ((), {})
         patterns = (*patterns, *args.tensor_pattern)

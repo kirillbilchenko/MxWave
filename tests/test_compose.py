@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 
 import pytest
@@ -14,11 +15,14 @@ from safetensors.torch import save_file
 from mxwave.adapters import qwen4_moe
 from mxwave.compose import (
     FP8_LINEAR_GROUP_NAME,
+    MXFP4_EXPERT_GROUP_NAME,
     compose_donor_tensors,
     compose_fp8_linears,
+    compose_mxfp4_experts,
     quantize_fp8_channelwise,
 )
 from mxwave.compose_cli import main
+from mxwave.core import quantize_mxfp4
 
 PREFIX = "model.language_model.layers.0"
 QKV = f"{PREFIX}.linear_attn.in_proj_qkv"
@@ -226,6 +230,92 @@ def test_chunked_fp8_quantization_matches_single_pass() -> None:
     assert whole[2] == pytest.approx(chunked[2], abs=1e-6)
     with pytest.raises(ValueError, match="chunk_rows"):
         quantize_fp8_channelwise(weight, chunk_rows=0)
+
+
+MTP_EXPERTS = "mtp.layers.0.mlp.experts"
+MTP_Q = "mtp.layers.0.self_attn.q_proj"
+
+
+def _add_mtp(root: Path) -> dict[str, torch.Tensor]:
+    """Add an MTP shard (4 experts, hidden 64, intermediate 32) ignored by regex and name."""
+    generator = torch.Generator().manual_seed(2)
+    tensors = {
+        f"{MTP_EXPERTS}.gate_up_proj": torch.randn(4, 64, 64, generator=generator).to(torch.bfloat16),
+        f"{MTP_EXPERTS}.down_proj": torch.randn(4, 64, 32, generator=generator).to(torch.bfloat16),
+        f"{MTP_Q}.weight": torch.randn(64, 64, generator=generator).to(torch.bfloat16),
+        "mtp.fc_embedding.weight": torch.randn(64, 64, generator=generator).to(torch.bfloat16),
+    }
+    save_file(tensors, str(root / "model-d.safetensors"))
+    index = json.loads((root / "model.safetensors.index.json").read_text())
+    index["weight_map"].update(dict.fromkeys(tensors, "model-d.safetensors"))
+    index["metadata"]["total_size"] += sum(t.numel() * 2 for t in tensors.values())
+    (root / "model.safetensors.index.json").write_text(json.dumps(index))
+    config = json.loads((root / "config.json").read_text())
+    quantization = config["quantization_config"]
+    quantization["config_groups"]["group_0"]["weights"] = {
+        "num_bits": 4, "type": "float", "group_size": 32, "strategy": "group",
+    }
+    quantization["ignore"] += ["re:.*mtp.*", MTP_Q, "mtp.fc_embedding"]
+    (root / "config.json").write_text(json.dumps(config))
+    return tensors
+
+
+def test_mxfp4_experts_unfuses_and_quantizes_the_mtp_bank(tmp_path: Path) -> None:
+    source, output = tmp_path / "src", tmp_path / "out"
+    _write_checkpoint(source)
+    source_tensors = _add_mtp(source)
+    report = compose_mxfp4_experts(
+        source, output, qwen4_moe.MTP_EXPERT_BANK_PATTERNS, qwen4_moe.MTP_EXPERT_TARGET_PATTERNS
+    )
+
+    assert report["expert_matrices"] == 12 and report["rewritten_shards"] == ["model-d.safetensors"]
+    assert report["sqnr_db_min"] > 15.0
+    index = json.loads((output / "model.safetensors.index.json").read_text())
+    assert f"{MTP_EXPERTS}.gate_up_proj" not in index["weight_map"]
+    gate_up = source_tensors[f"{MTP_EXPERTS}.gate_up_proj"]
+    expected = quantize_mxfp4(gate_up[2, 32:], scale_percentile=99.5, method="mse", mse_clip_depth=4)
+    assert torch.equal(_read(output, f"{MTP_EXPERTS}.2.up_proj.weight_packed"), expected[0])
+    assert torch.equal(_read(output, f"{MTP_EXPERTS}.2.up_proj.weight_scale"), expected[1])
+    assert _read(output, f"{MTP_EXPERTS}.3.down_proj.weight_packed").shape == (64, 16)
+    assert _read(output, f"{MTP_Q}.weight").dtype == torch.bfloat16
+    assert (output / "model-a.safetensors").read_bytes() == (source / "model-a.safetensors").read_bytes()
+
+    quantization = json.loads((output / "config.json").read_text())["quantization_config"]
+    group = quantization["config_groups"][MXFP4_EXPERT_GROUP_NAME]
+    assert group["format"] == "mxfp4-pack-quantized" and group["weights"]["num_bits"] == 4
+    assert "re:.*mtp.*" not in quantization["ignore"]
+    assert {MTP_Q, "mtp.fc_embedding"} <= set(quantization["ignore"])
+    assert not any(entry.startswith(f"{MTP_EXPERTS}.") for entry in quantization["ignore"])
+
+
+def test_mtp_presets_compose_fp8_linears_twice_into_one_group(tmp_path: Path) -> None:
+    source, head, mtp = tmp_path / "src", tmp_path / "head", tmp_path / "mtp"
+    _write_checkpoint(source)
+    _add_mtp(source)
+    compose_fp8_linears(source, head, qwen4_moe.FP8_LM_HEAD_WEIGHT_PATTERNS,
+                        qwen4_moe.FP8_LM_HEAD_MODULE_PATTERNS)
+    report = compose_fp8_linears(head, mtp, qwen4_moe.FP8_MTP_WEIGHT_PATTERNS,
+                                 qwen4_moe.FP8_MTP_MODULE_PATTERNS)
+
+    assert report["fp8_tensors"] == 1
+    assert _read(mtp, f"{MTP_Q}.weight").dtype == torch.float8_e4m3fn
+    quantization = json.loads((mtp / "config.json").read_text())["quantization_config"]
+    targets = quantization["config_groups"][FP8_LINEAR_GROUP_NAME]["targets"]
+    assert len(targets) == 1 + len(qwen4_moe.FP8_MTP_MODULE_PATTERNS)
+    assert MTP_Q not in quantization["ignore"] and "re:.*mtp.*" not in quantization["ignore"]
+    assert "mtp.fc_embedding" in quantization["ignore"]
+    assert any(re.fullmatch(t[3:], "model.layers.0.self_attn.q_proj") for t in targets)
+
+
+def test_mxfp4_experts_rejects_non_bank_selections(tmp_path: Path) -> None:
+    source = tmp_path / "src"
+    _write_checkpoint(source)
+    _add_mtp(source)
+    with pytest.raises(ValueError, match="only fused expert banks"):
+        compose_mxfp4_experts(source, tmp_path / "o1", (rf"{MTP_Q}\.weight",), (r".*",))
+    with pytest.raises(ValueError, match="No target pattern matches"):
+        compose_mxfp4_experts(source, tmp_path / "o2", qwen4_moe.MTP_EXPERT_BANK_PATTERNS,
+                              (r"^nothing$",))
 
 
 def test_cli_lm_head_preset_converts_only_the_head(

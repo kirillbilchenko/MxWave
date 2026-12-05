@@ -1,10 +1,12 @@
 """Compose new checkpoints from an existing compressed-tensors checkpoint.
 
-Two bounded, shard-at-a-time operations derive a new checkpoint directory:
+Three bounded, shard-at-a-time operations derive a new checkpoint directory:
 
 * :func:`compose_fp8_linears` converts selected source-precision passthrough
   linear weights to channel-wise FP8 E4M3 with dynamic per-token FP8
   activations (``compressed-tensors`` ``float-quantized``).
+* :func:`compose_mxfp4_experts` converts selected source-precision fused
+  expert banks, for example an MTP head's, to per-expert MXFP4.
 * :func:`compose_donor_tensors` replaces selected tensors with byte-identical
   tensors read from a donor checkpoint, for example an official FP8 table.
 
@@ -34,17 +36,22 @@ from .checkpoint import (
     _directory_has_artifacts,
     locked_output_directory,
 )
+from .core import dequant_mxfp4, quantize_mxfp4
 
 __all__ = [
     "FP8_LINEAR_GROUP_NAME",
+    "MXFP4_EXPERT_GROUP_NAME",
     "compose_donor_tensors",
     "compose_fp8_linears",
+    "compose_mxfp4_experts",
     "quantize_fp8_channelwise",
 ]
 
 INDEX_FILENAME = "model.safetensors.index.json"
 FP8_LINEAR_GROUP_NAME = "mxwave_fp8_linears"
 FP8_REPORT_FILENAME = "mxwave-fp8-linears.json"
+MXFP4_EXPERT_GROUP_NAME = "mxwave_mxfp4_experts"
+MXFP4_REPORT_FILENAME = "mxwave-mxfp4-experts.json"
 DONOR_REPORT_FILENAME = "mxwave-donor-tensors.json"
 _FP8_MAX = float(torch.finfo(torch.float8_e4m3fn).max)
 _FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -194,6 +201,54 @@ def quantize_fp8_channelwise(
     return quantized, scale.to(torch.bfloat16), sqnr
 
 
+_TENSOR_SUFFIXES = (
+    ".weight_packed", ".weight_scale", ".weight_zero_point", ".weight_shape",
+    ".input_scale", ".weight", ".bias",
+)
+
+
+def _module_names(weight_map: Mapping[str, str]) -> set[str]:
+    """Return the module name of every tensor key that carries a known parameter suffix."""
+    modules = set()
+    for key in weight_map:
+        for suffix in _TENSOR_SUFFIXES:
+            if key.endswith(suffix):
+                modules.add(key[: -len(suffix)])
+                break
+    return modules
+
+
+def _is_ignored(quantization: Mapping[str, Any], module: str) -> bool:
+    """Return whether ``ignore`` lists ``module`` exactly or through a ``re:`` entry."""
+    for entry in quantization.get("ignore", []):
+        if entry == module or (entry.startswith("re:") and re.fullmatch(entry[3:], module)):
+            return True
+    return False
+
+
+def _release_from_ignore(
+    quantization: dict[str, Any], modules: set[str], all_modules: set[str]
+) -> None:
+    """Remove ``modules`` from ``ignore`` without changing any other module's precision.
+
+    Exact entries are dropped. A ``re:`` entry that matches a released module is
+    replaced by explicit entries for every other module it matched.
+    """
+    kept: list[str] = []
+    for entry in quantization.get("ignore", []):
+        if entry in modules:
+            continue
+        if entry.startswith("re:"):
+            pattern = re.compile(entry[3:])
+            if any(pattern.fullmatch(module) for module in modules):
+                kept.extend(
+                    sorted(m for m in all_modules - modules if pattern.fullmatch(m))
+                )
+                continue
+        kept.append(entry)
+    quantization["ignore"] = list(dict.fromkeys(kept))
+
+
 def _fp8_group(module_patterns: Sequence[str]) -> dict[str, Any]:
     return {
         "format": "float-quantized",
@@ -232,21 +287,17 @@ def compose_fp8_linears(
     if not selected:
         raise ValueError("No tensors matched the FP8 selection")
     quantization = config["quantization_config"]
-    ignored = set(quantization.get("ignore", []))
     compiled_modules = [re.compile(pattern) for pattern in module_patterns]
     modules = []
     for name in selected:
         if not name.endswith(".weight"):
             raise ValueError(f"FP8 selection must contain only .weight tensors: {name}")
         module = name[: -len(".weight")]
-        if module not in ignored:
+        if not _is_ignored(quantization, module):
             raise ValueError(f"{module} is not a source-precision passthrough module")
         if not any(pattern.fullmatch(module) for pattern in compiled_modules):
             raise ValueError(f"No module pattern matches the selected module {module}")
         modules.append(module)
-    if FP8_LINEAR_GROUP_NAME in quantization.get("config_groups", {}):
-        raise ValueError(f"Checkpoint already contains the {FP8_LINEAR_GROUP_NAME} group")
-
     shards = sorted({weight_map[name] for name in selected})
     chosen = set(selected)
     sqnr: dict[str, float] = {}
@@ -270,8 +321,14 @@ def compose_fp8_linears(
                     size_delta += quantized.numel() + scale.numel() * 2 - tensor.numel() * tensor.element_size()
             _save_shard(tensors, output / shard)
 
-        quantization["ignore"] = [m for m in quantization.get("ignore", []) if m not in set(modules)]
-        quantization.setdefault("config_groups", {})[FP8_LINEAR_GROUP_NAME] = _fp8_group(module_patterns)
+        _release_from_ignore(quantization, set(modules), _module_names(weight_map))
+        groups = quantization.setdefault("config_groups", {})
+        if FP8_LINEAR_GROUP_NAME in groups:
+            # A later run adds layers to the same channel-wise W8A8 scheme.
+            targets = groups[FP8_LINEAR_GROUP_NAME]["targets"]
+            targets.extend(t for t in _fp8_group(module_patterns)["targets"] if t not in targets)
+        else:
+            groups[FP8_LINEAR_GROUP_NAME] = _fp8_group(module_patterns)
         quantization["format"] = "mixed-precision"
         for group in quantization["config_groups"].values():
             if isinstance(group, dict) and group.get("format") is None:
@@ -290,6 +347,130 @@ def compose_fp8_linears(
             "per_tensor_sqnr_db": sqnr,
         }
         _finish(output, index, weight_map, size_delta, config, FP8_REPORT_FILENAME, report)
+    return report
+
+
+def _mxfp4_group(quantization: Mapping[str, Any], target_patterns: Sequence[str]) -> dict[str, Any]:
+    """Copy the checkpoint's existing MXFP4 group scheme, retargeted to new modules."""
+    for group in quantization.get("config_groups", {}).values():
+        if isinstance(group, dict) and group.get("format") in (None, "mxfp4-pack-quantized") \
+                and group.get("weights", {}).get("num_bits") == 4:
+            return {
+                **{k: v for k, v in group.items() if k != "targets"},
+                "format": "mxfp4-pack-quantized",
+                "targets": [f"re:{pattern}" for pattern in target_patterns],
+            }
+    raise ValueError("The source checkpoint has no MXFP4 config group to copy")
+
+
+def compose_mxfp4_experts(
+    source_dir: str | Path,
+    output_dir: str | Path,
+    bank_patterns: Sequence[str],
+    target_patterns: Sequence[str],
+    *,
+    scale_percentile: float = 99.5,
+    mse_clip_depth: int = 4,
+    device: torch.device | str = "cpu",
+) -> dict[str, Any]:
+    """Quantize selected source-precision fused expert banks to per-expert MXFP4.
+
+    ``bank_patterns`` select fused ``*.mlp.experts.gate_up_proj`` (gate rows
+    first, then up rows) and ``*.mlp.experts.down_proj`` tensors by full-name
+    regex. Each bank becomes per-expert ``gate_proj``/``up_proj``/``down_proj``
+    ``weight_packed``/``weight_scale`` tensors, using the same unweighted MSE
+    scale search as the routed-expert converter. ``target_patterns`` are the
+    module regexes written to the new config group; they must match every
+    emitted expert module.
+    """
+    source, output = Path(source_dir), Path(output_dir)
+    _require_empty_output(source, output)
+    config, index, weight_map = _load_checkpoint(source)
+    selected = _select(list(weight_map), bank_patterns)
+    if not selected:
+        raise ValueError("No tensors matched the MXFP4 expert selection")
+    for name in selected:
+        if not name.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj")):
+            raise ValueError(f"MXFP4 selection must contain only fused expert banks: {name}")
+    quantization = config["quantization_config"]
+    group = MXFP4_EXPERT_GROUP_NAME
+    if group in quantization.get("config_groups", {}):
+        raise ValueError(f"Checkpoint already contains the {group} group")
+    new_group = _mxfp4_group(quantization, target_patterns)
+    compiled_targets = [re.compile(pattern) for pattern in target_patterns]
+
+    shards = sorted({weight_map[name] for name in selected})
+    chosen = set(selected)
+    modules: set[str] = set()
+    sqnr: dict[str, float] = {}
+    size_delta = 0
+    with locked_output_directory(output, source_dir=source):
+        _prepare_output(source, output, set(shards))
+        for shard in shards:
+            tensors: dict[str, torch.Tensor] = {}
+            with safe_open(str(source / shard), "pt") as handle:
+                for key in handle.keys():  # noqa: SIM118 - safe_open is not a mapping
+                    bank = handle.get_tensor(key)
+                    if key not in chosen:
+                        tensors[key] = bank.contiguous()
+                        continue
+                    if bank.ndim != 3 or bank.dtype not in _FLOAT_DTYPES:
+                        raise ValueError(f"{key} is not a source-precision fused expert bank")
+                    stack, kind = key.rsplit(".", 1)
+                    parts: tuple[tuple[str, int, int], ...]
+                    if kind == "gate_up_proj":
+                        if bank.shape[1] % 2:
+                            raise ValueError(f"{key} has an odd number of gate/up rows")
+                        half = bank.shape[1] // 2
+                        parts = (("gate_proj", 0, half), ("up_proj", half, bank.shape[1]))
+                    else:
+                        parts = (("down_proj", 0, bank.shape[1]),)
+                    for expert in range(bank.shape[0]):
+                        for projection, start, stop in parts:
+                            module = f"{stack}.{expert}.{projection}"
+                            if not any(p.fullmatch(module) for p in compiled_targets):
+                                raise ValueError(f"No target pattern matches {module}")
+                            weight = bank[expert, start:stop].to(device)
+                            packed, scales = quantize_mxfp4(
+                                weight, scale_percentile=scale_percentile,
+                                method="mse", mse_clip_depth=mse_clip_depth,
+                            )
+                            signal = float(weight.float().pow(2).sum())
+                            error = weight.float() - dequant_mxfp4(packed, scales, tuple(weight.shape))
+                            noise = float(error.pow(2).sum())
+                            sqnr[module] = round(
+                                math.inf if noise == 0.0 else 10.0 * math.log10(signal / noise), 3
+                            )
+                            for suffix, tensor in (("weight_packed", packed), ("weight_scale", scales)):
+                                tensors[f"{module}.{suffix}"] = tensor.cpu().contiguous()
+                                weight_map[f"{module}.{suffix}"] = shard
+                                size_delta += tensor.numel()
+                            modules.add(module)
+                    del weight_map[key]
+                    size_delta -= bank.numel() * bank.element_size()
+            _save_shard(tensors, output / shard)
+
+        _release_from_ignore(quantization, modules, _module_names(weight_map))
+        quantization.setdefault("config_groups", {})[group] = new_group
+        quantization["format"] = "mixed-precision"
+        values = list(sqnr.values())
+        report = {
+            "operation": "mxfp4-experts",
+            "source_dir": str(source),
+            "bank_patterns": list(bank_patterns),
+            "target_patterns": list(target_patterns),
+            "scale_search": {
+                "method": "unweighted-mse", "scale_percentile": scale_percentile,
+                "mse_clip_depth": mse_clip_depth, "includes_no_clipping_candidate": True,
+            },
+            "expert_matrices": len(values),
+            "rewritten_shards": shards,
+            "sqnr_db_mean": round(sum(values) / len(values), 3),
+            "sqnr_db_min": min(values),
+            "size_delta_bytes": size_delta,
+            "per_matrix_sqnr_db": sqnr,
+        }
+        _finish(output, index, weight_map, size_delta, config, MXFP4_REPORT_FILENAME, report)
     return report
 
 

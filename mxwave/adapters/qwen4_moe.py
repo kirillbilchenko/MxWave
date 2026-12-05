@@ -11,8 +11,9 @@ from .qwen3_5_moe import build_fused_expert_layout
 POLICY_NAME = "qwen4-moe-routed-experts"
 _ARCHITECTURE = "Qwen4MoeForConditionalGeneration"
 _TEXT_MODEL_TYPE = "qwen4_moe_text"
-# The MTP head stores its own fused expert bank. It is kept in source precision,
-# like the rest of the MTP module, and is excluded from the quantization targets.
+# The MTP head stores its own fused expert bank. The routed-expert converter keeps
+# it in source precision; ``mxwave-compose mxfp4-experts --preset qwen4-mtp-experts``
+# can convert it afterwards.
 _MTP_STACK = "mtp.layers"
 
 _LAYER = r"model\.language_model\.layers\.\d+\."
@@ -24,8 +25,9 @@ _FP8_PROJECTIONS = (
 )
 # Linear layers read on every decode step that FP8 can serve without custom
 # kernels. Every member of vLLM's fused qkv_proj, in_proj_qkvz and gate_up_proj
-# groups is included so each fused module has a single scheme. The LM head,
-# routers, QSA indexer, in_proj_a/b, hyper-connections and MTP stay BF16.
+# groups is included so each fused module has a single scheme. Routers, the QSA
+# indexer, in_proj_a/b and hyper-connections stay BF16; the LM head and the MTP
+# layer have their own presets below.
 FP8_LINEAR_WEIGHT_PATTERNS = tuple(rf"{_LAYER}{p}\.weight" for p in _FP8_PROJECTIONS)
 FP8_LINEAR_MODULE_PATTERNS = tuple(f"^{_MODULE_LAYER}{p}$" for p in _FP8_PROJECTIONS)
 # The output head is read in full twice per MTP step: once for the target and
@@ -34,6 +36,22 @@ FP8_LINEAR_MODULE_PATTERNS = tuple(f"^{_MODULE_LAYER}{p}$" for p in _FP8_PROJECT
 # ParallelLMHead too, or the FP8 checkpoint fails to load.
 FP8_LM_HEAD_WEIGHT_PATTERNS = (r"lm_head\.weight",)
 FP8_LM_HEAD_MODULE_PATTERNS = (r"^(?:.*\.)?lm_head$",)
+# The MTP drafter layer (full attention + MoE) runs once per decode step. Its
+# checkpoint names start with "mtp."; vLLM names the drafter's modules "model.",
+# so module patterns accept both prefixes. The fc projections, router, indexer
+# and hyper-connections stay BF16, matching the decoder layers.
+_MTP_LAYER = r"mtp\.layers\.\d+\."
+_MTP_MODULE_LAYER = r"(?:mtp|model)\.layers\.\d+\."
+_MTP_FP8_PROJECTIONS = (
+    r"self_attn\.(?:q_proj|k_proj|v_proj|o_proj)",
+    r"mlp\.shared_expert\.(?:gate_proj|up_proj|down_proj)",
+)
+FP8_MTP_WEIGHT_PATTERNS = tuple(rf"{_MTP_LAYER}{p}\.weight" for p in _MTP_FP8_PROJECTIONS)
+FP8_MTP_MODULE_PATTERNS = tuple(f"^{_MTP_MODULE_LAYER}{p}$" for p in _MTP_FP8_PROJECTIONS)
+MTP_EXPERT_BANK_PATTERNS = (rf"{_MTP_LAYER}mlp\.experts\.(?:gate_up_proj|down_proj)",)
+MTP_EXPERT_TARGET_PATTERNS = (
+    rf"^{_MTP_MODULE_LAYER}mlp\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)$",
+)
 # Qwen's official FP8 checkpoint stores the n-gram (PLE) table as 128 FP8 shards
 # plus one per-table scale; vLLM selects that layout from ple_embedding_dtype.
 PLE_TABLE_PATTERNS = (r".*\.ple\.ple_embedding\.ngram_embedding\..*",)
@@ -44,6 +62,10 @@ __all__ = [
     "FP8_LINEAR_WEIGHT_PATTERNS",
     "FP8_LM_HEAD_MODULE_PATTERNS",
     "FP8_LM_HEAD_WEIGHT_PATTERNS",
+    "FP8_MTP_MODULE_PATTERNS",
+    "FP8_MTP_WEIGHT_PATTERNS",
+    "MTP_EXPERT_BANK_PATTERNS",
+    "MTP_EXPERT_TARGET_PATTERNS",
     "PLE_FP8_TEXT_CONFIG",
     "PLE_TABLE_PATTERNS",
     "POLICY_NAME",
