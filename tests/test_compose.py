@@ -215,3 +215,31 @@ def test_symlinks_inside_the_source_are_allowed(tmp_path: Path) -> None:
     compose_fp8_linears(source, tmp_path / "out", qwen4_moe.FP8_LINEAR_WEIGHT_PATTERNS,
                         qwen4_moe.FP8_LINEAR_MODULE_PATTERNS)
     assert (tmp_path / "out" / "tokenizer_alias.json").read_text() == "{}"
+
+
+def test_chunked_fp8_quantization_matches_single_pass() -> None:
+    weight = torch.randn(37, 64).to(torch.bfloat16)
+    whole = quantize_fp8_channelwise(weight, chunk_rows=1024)
+    chunked = quantize_fp8_channelwise(weight, chunk_rows=5)
+    assert torch.equal(whole[0].view(torch.uint8), chunked[0].view(torch.uint8))
+    assert torch.equal(whole[1], chunked[1])
+    assert whole[2] == pytest.approx(chunked[2], abs=1e-6)
+    with pytest.raises(ValueError, match="chunk_rows"):
+        quantize_fp8_channelwise(weight, chunk_rows=0)
+
+
+def test_cli_lm_head_preset_converts_only_the_head(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source, output = tmp_path / "src", tmp_path / "head"
+    _write_checkpoint(source)
+    assert main(["fp8-linears", "--source-dir", str(source), "--output-dir", str(output),
+                 "--preset", "qwen4-lm-head"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["fp8_tensors"] == 1
+    assert report["rewritten_shards"] == ["model-c.safetensors"]
+    assert _read(output, "lm_head.weight").dtype == torch.float8_e4m3fn
+    assert _read(output, "lm_head.weight_scale").shape == (8, 1)
+    assert _read(output, f"{QKV}.weight").dtype == torch.bfloat16
+    quantization = json.loads((output / "config.json").read_text())["quantization_config"]
+    assert "lm_head" not in quantization["ignore"]

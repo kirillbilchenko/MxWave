@@ -163,18 +163,35 @@ def _require_empty_output(source_dir: Path, output_dir: Path) -> None:
         raise ValueError("output_dir must differ from the source directory")
 
 
-def quantize_fp8_channelwise(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, float]:
-    """Return FP8 E4M3 weights, one BF16 scale per output row, and the SQNR in dB."""
+def quantize_fp8_channelwise(
+    weight: torch.Tensor, *, chunk_rows: int = 8192
+) -> tuple[torch.Tensor, torch.Tensor, float]:
+    """Return FP8 E4M3 weights, one BF16 scale per output row, and the SQNR in dB.
+
+    Rows are processed in chunks so float32 temporaries stay bounded for very
+    large matrices such as a full-vocabulary output head.
+    """
     if weight.ndim != 2 or weight.dtype not in _FLOAT_DTYPES:
         raise ValueError("FP8 conversion requires a floating two-dimensional weight")
-    values = weight.to(torch.float32)
-    scale = (values.abs().amax(dim=1, keepdim=True) / _FP8_MAX).clamp(min=torch.finfo(torch.float32).tiny)
-    quantized = (values / scale).clamp(-_FP8_MAX, _FP8_MAX).to(torch.float8_e4m3fn)
-    reconstructed = quantized.to(torch.float32) * scale
-    signal = float(values.pow(2).mean())
-    noise = float((values - reconstructed).pow(2).mean())
+    if chunk_rows <= 0:
+        raise ValueError("chunk_rows must be positive")
+    rows = weight.shape[0]
+    quantized = torch.empty(weight.shape, dtype=torch.float8_e4m3fn, device=weight.device)
+    scale = torch.empty((rows, 1), dtype=torch.float32, device=weight.device)
+    signal = noise = 0.0
+    for start in range(0, rows, chunk_rows):
+        stop = min(start + chunk_rows, rows)
+        values = weight[start:stop].to(torch.float32)
+        chunk_scale = (values.abs().amax(dim=1, keepdim=True) / _FP8_MAX).clamp(
+            min=torch.finfo(torch.float32).tiny
+        )
+        chunk = (values / chunk_scale).clamp_(-_FP8_MAX, _FP8_MAX).to(torch.float8_e4m3fn)
+        signal += float(values.pow(2).sum())
+        noise += float((values - chunk.to(torch.float32) * chunk_scale).pow(2).sum())
+        quantized[start:stop] = chunk
+        scale[start:stop] = chunk_scale
     sqnr = math.inf if noise == 0.0 else 10.0 * math.log10(signal / noise)
-    return quantized.contiguous(), scale.to(torch.bfloat16).contiguous(), sqnr
+    return quantized, scale.to(torch.bfloat16), sqnr
 
 
 def _fp8_group(module_patterns: Sequence[str]) -> dict[str, Any]:

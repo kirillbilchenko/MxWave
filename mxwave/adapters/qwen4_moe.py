@@ -28,6 +28,12 @@ _FP8_PROJECTIONS = (
 # routers, QSA indexer, in_proj_a/b, hyper-connections and MTP stay BF16.
 FP8_LINEAR_WEIGHT_PATTERNS = tuple(rf"{_LAYER}{p}\.weight" for p in _FP8_PROJECTIONS)
 FP8_LINEAR_MODULE_PATTERNS = tuple(f"^{_MODULE_LAYER}{p}$" for p in _FP8_PROJECTIONS)
+# The output head is read in full twice per MTP step: once for the target and
+# once for the drafter, which shares the target's head after loading. FP8 halves
+# both reads, but vLLM must pass its quantization config to the drafter's
+# ParallelLMHead too, or the FP8 checkpoint fails to load.
+FP8_LM_HEAD_WEIGHT_PATTERNS = (r"lm_head\.weight",)
+FP8_LM_HEAD_MODULE_PATTERNS = (r"^(?:.*\.)?lm_head$",)
 # Qwen's official FP8 checkpoint stores the n-gram (PLE) table as 128 FP8 shards
 # plus one per-table scale; vLLM selects that layout from ple_embedding_dtype.
 PLE_TABLE_PATTERNS = (r".*\.ple\.ple_embedding\.ngram_embedding\..*",)
@@ -36,6 +42,8 @@ PLE_FP8_TEXT_CONFIG = {"ple_embedding_dtype": "float8_e4m3fn"}
 __all__ = [
     "FP8_LINEAR_MODULE_PATTERNS",
     "FP8_LINEAR_WEIGHT_PATTERNS",
+    "FP8_LM_HEAD_MODULE_PATTERNS",
+    "FP8_LM_HEAD_WEIGHT_PATTERNS",
     "PLE_FP8_TEXT_CONFIG",
     "PLE_TABLE_PATTERNS",
     "POLICY_NAME",
