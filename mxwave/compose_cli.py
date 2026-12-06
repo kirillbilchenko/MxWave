@@ -13,6 +13,7 @@ from .compose import compose_donor_tensors, compose_fp8_linears, compose_mxfp4_e
 
 FP8_PRESETS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "qwen4-attention": (qwen4_moe.FP8_LINEAR_WEIGHT_PATTERNS, qwen4_moe.FP8_LINEAR_MODULE_PATTERNS),
+    "qwen4-hc": (qwen4_moe.FP8_HC_WEIGHT_PATTERNS, qwen4_moe.FP8_HC_MODULE_PATTERNS),
     "qwen4-lm-head": (qwen4_moe.FP8_LM_HEAD_WEIGHT_PATTERNS, qwen4_moe.FP8_LM_HEAD_MODULE_PATTERNS),
     "qwen4-mtp-attention": (qwen4_moe.FP8_MTP_WEIGHT_PATTERNS, qwen4_moe.FP8_MTP_MODULE_PATTERNS),
 }

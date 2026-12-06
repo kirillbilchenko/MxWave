@@ -342,3 +342,44 @@ def test_cli_lm_head_preset_converts_only_the_head(
     assert _read(output, f"{QKV}.weight").dtype == torch.bfloat16
     quantization = json.loads((output / "config.json").read_text())["quantization_config"]
     assert "lm_head" not in quantization["ignore"]
+
+
+def test_cli_hc_preset_converts_decoder_and_mtp_hyper_connections(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source, output = tmp_path / "src", tmp_path / "hc"
+    _write_checkpoint(source)
+    generator = torch.Generator().manual_seed(3)
+    decoder = f"{PREFIX}.attn_hyper_connection"
+    mtp = "mtp.layers.0.mlp_hyper_connection"
+    mixer = "model.language_model.hyper_connection_mixer"
+    names = [f"{decoder}.input_mix_weight_down", f"{decoder}.block_inject_weight",
+             f"{decoder}.input_mix_weight_up", f"{mtp}.input_mix_weight_up",
+             f"{mixer}.input_mix_weight_up"]
+    tensors = {f"{n}.weight": torch.randn(32, 16, generator=generator).to(torch.bfloat16)
+               for n in names}
+    save_file(tensors, str(source / "model-h.safetensors"))
+    index = json.loads((source / "model.safetensors.index.json").read_text())
+    index["weight_map"].update(dict.fromkeys(tensors, "model-h.safetensors"))
+    index["metadata"]["total_size"] += sum(t.numel() * 2 for t in tensors.values())
+    (source / "model.safetensors.index.json").write_text(json.dumps(index))
+    config = json.loads((source / "config.json").read_text())
+    config["quantization_config"]["ignore"] += names
+    (source / "config.json").write_text(json.dumps(config))
+
+    assert main(["fp8-linears", "--source-dir", str(source), "--output-dir", str(output),
+                 "--preset", "qwen4-hc"]) == 0
+    assert json.loads(capsys.readouterr().out)["fp8_tensors"] == 4
+
+    assert _read(output, f"{mixer}.input_mix_weight_up.weight").dtype == torch.bfloat16
+    for name in names[:4]:
+        assert _read(output, f"{name}.weight").dtype == torch.float8_e4m3fn
+    quantization = json.loads((output / "config.json").read_text())["quantization_config"]
+    assert set(quantization["ignore"]) & set(names) == {mixer + ".input_mix_weight_up"}
+    targets = quantization["config_groups"][FP8_LINEAR_GROUP_NAME]["targets"]
+    # vLLM renames model.language_model.* to model.* and loads MTP layers as model.*.
+    for module in ("model.layers.3.attn_hyper_connection.block_inject_weight",
+                   "model.layers.0.mlp_hyper_connection.input_mix_weight_up"):
+        assert any(re.fullmatch(t[3:], module) for t in targets)
+    assert not any(re.fullmatch(t[3:], "model.hyper_connection_mixer.input_mix_weight_up")
+                   for t in targets)
