@@ -26,8 +26,8 @@ _FP8_PROJECTIONS = (
 # Linear layers read on every decode step that FP8 can serve without custom
 # kernels. Every member of vLLM's fused qkv_proj, in_proj_qkvz and gate_up_proj
 # groups is included so each fused module has a single scheme. Routers, the QSA
-# indexer, in_proj_a/b and hyper-connections stay BF16; the LM head and the MTP
-# layer have their own presets below.
+# indexer and in_proj_a/b stay BF16; the LM head, the hyper-connections and the
+# MTP layer have their own presets below.
 FP8_LINEAR_WEIGHT_PATTERNS = tuple(rf"{_LAYER}{p}\.weight" for p in _FP8_PROJECTIONS)
 FP8_LINEAR_MODULE_PATTERNS = tuple(f"^{_MODULE_LAYER}{p}$" for p in _FP8_PROJECTIONS)
 # The output head is read in full twice per MTP step: once for the target and
@@ -52,12 +52,28 @@ MTP_EXPERT_BANK_PATTERNS = (rf"{_MTP_LAYER}mlp\.experts\.(?:gate_up_proj|down_pr
 MTP_EXPERT_TARGET_PATTERNS = (
     rf"^{_MTP_MODULE_LAYER}mlp\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)$",
 )
+# Hyper-connection mixing projections (input_mix_weight_up, and input_mix_weight_down
+# + block_inject_weight, which vLLM merges into one module) are read twice per
+# decoder layer per decode step. With channel-wise FP8 weights, vLLM's Qwen4
+# GatedResidual runs them through FP8 weight-only HC kernels. Module patterns
+# match checkpoint names and vLLM's names for the decoder ("model.layers.") and
+# the MTP drafter. The final hyper_connection_mixer stays BF16.
+_HC_PROJECTIONS = (
+    r"(?:attn|mlp)_hyper_connection\.(?:input_mix_weight_up|input_mix_weight_down"
+    r"|block_inject_weight)"
+)
+FP8_HC_WEIGHT_PATTERNS = (
+    rf"(?:model\.language_model|mtp)\.layers\.\d+\.{_HC_PROJECTIONS}\.weight",
+)
+FP8_HC_MODULE_PATTERNS = (rf"^(?:{_MODULE_LAYER}|{_MTP_MODULE_LAYER}){_HC_PROJECTIONS}$",)
 # Qwen's official FP8 checkpoint stores the n-gram (PLE) table as 128 FP8 shards
 # plus one per-table scale; vLLM selects that layout from ple_embedding_dtype.
 PLE_TABLE_PATTERNS = (r".*\.ple\.ple_embedding\.ngram_embedding\..*",)
 PLE_FP8_TEXT_CONFIG = {"ple_embedding_dtype": "float8_e4m3fn"}
 
 __all__ = [
+    "FP8_HC_MODULE_PATTERNS",
+    "FP8_HC_WEIGHT_PATTERNS",
     "FP8_LINEAR_MODULE_PATTERNS",
     "FP8_LINEAR_WEIGHT_PATTERNS",
     "FP8_LM_HEAD_MODULE_PATTERNS",
