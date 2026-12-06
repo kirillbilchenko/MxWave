@@ -9,6 +9,8 @@ Three bounded, shard-at-a-time operations derive a new checkpoint directory:
   expert banks, for example an MTP head's, to per-expert MXFP4.
 * :func:`compose_donor_tensors` replaces selected tensors with byte-identical
   tensors read from a donor checkpoint, for example an official FP8 table.
+* :func:`compose_replace_tensors` swaps selected tensors in place for the donor's
+  same-named, same-shape, same-dtype tensors, for example recalibrated experts.
 
 Shards that contain no selected tensor are hard-linked from the source (copied
 when hard links are unavailable). Only affected shards are rewritten. Every
@@ -30,6 +32,7 @@ from typing import Any
 import torch
 from safetensors import safe_open
 
+from .activation_stats import ExpertActivationStats, open_expert_activation_stats
 from .checkpoint import (
     _atomic_save_shard,
     _atomic_write_text,
@@ -44,6 +47,7 @@ __all__ = [
     "compose_donor_tensors",
     "compose_fp8_linears",
     "compose_mxfp4_experts",
+    "compose_replace_tensors",
     "quantize_fp8_channelwise",
 ]
 
@@ -53,6 +57,7 @@ FP8_REPORT_FILENAME = "mxwave-fp8-linears.json"
 MXFP4_EXPERT_GROUP_NAME = "mxwave_mxfp4_experts"
 MXFP4_REPORT_FILENAME = "mxwave-mxfp4-experts.json"
 DONOR_REPORT_FILENAME = "mxwave-donor-tensors.json"
+REPLACE_REPORT_FILENAME = "mxwave-replace-tensors.json"
 _FP8_MAX = float(torch.finfo(torch.float8_e4m3fn).max)
 _FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
@@ -368,6 +373,24 @@ def _mxfp4_group(quantization: Mapping[str, Any], target_patterns: Sequence[str]
     raise ValueError("The source checkpoint has no MXFP4 config group to copy")
 
 
+def _expected_expert_widths(
+    source: Path, weight_map: Mapping[str, str], selected: Sequence[str]
+) -> dict[str, int]:
+    """Return every per-expert module the selected banks will emit and its input width."""
+    widths: dict[str, int] = {}
+    for key in selected:
+        with safe_open(str(source / weight_map[key]), "pt") as handle:
+            shape = tuple(handle.get_slice(key).get_shape())
+        if len(shape) != 3:
+            raise ValueError(f"{key} is not a fused expert bank")
+        stack, kind = key.rsplit(".", 1)
+        projections = ("gate_proj", "up_proj") if kind == "gate_up_proj" else ("down_proj",)
+        for expert in range(shape[0]):
+            for projection in projections:
+                widths[f"{stack}.{expert}.{projection}"] = shape[2]
+    return widths
+
+
 def compose_mxfp4_experts(
     source_dir: str | Path,
     output_dir: str | Path,
@@ -377,6 +400,7 @@ def compose_mxfp4_experts(
     scale_percentile: float = 99.5,
     mse_clip_depth: int = 4,
     device: torch.device | str = "cpu",
+    activation_stats: str | Path | None = None,
 ) -> dict[str, Any]:
     """Quantize selected source-precision fused expert banks to per-expert MXFP4.
 
@@ -387,6 +411,12 @@ def compose_mxfp4_experts(
     scale search as the routed-expert converter. ``target_patterns`` are the
     module regexes written to the new config group; they must match every
     emitted expert module.
+
+    ``activation_stats`` optionally points to a per-expert ``rms`` statistics file;
+    experts that have an entry use gamma-weighted MSE scale search, the others fall
+    back to unweighted MSE. Entries for other stacks (for example decoder experts
+    while composing MTP experts) are ignored; entries for unknown modules of the
+    selected stacks are an error.
     """
     source, output = Path(source_dir), Path(output_dir)
     _require_empty_output(source, output)
@@ -397,6 +427,11 @@ def compose_mxfp4_experts(
     for name in selected:
         if not name.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj")):
             raise ValueError(f"MXFP4 selection must contain only fused expert banks: {name}")
+    stats: ExpertActivationStats | None = None
+    if activation_stats is not None:
+        stats = open_expert_activation_stats(
+            activation_stats, _expected_expert_widths(source, weight_map, selected)
+        )
     quantization = config["quantization_config"]
     group = MXFP4_EXPERT_GROUP_NAME
     if group in quantization.get("config_groups", {}):
@@ -436,9 +471,11 @@ def compose_mxfp4_experts(
                             if not any(p.fullmatch(module) for p in compiled_targets):
                                 raise ValueError(f"No target pattern matches {module}")
                             weight = bank[expert, start:stop].to(device)
+                            gamma = stats.gamma(module) if stats is not None else None
                             packed, scales = quantize_mxfp4(
                                 weight, scale_percentile=scale_percentile,
                                 method="mse", mse_clip_depth=mse_clip_depth,
+                                gamma=gamma,
                             )
                             signal = float(weight.float().pow(2).sum())
                             error = weight.float() - dequant_mxfp4(packed, scales, tuple(weight.shape))
@@ -465,9 +502,11 @@ def compose_mxfp4_experts(
             "bank_patterns": list(bank_patterns),
             "target_patterns": list(target_patterns),
             "scale_search": {
-                "method": "unweighted-mse", "scale_percentile": scale_percentile,
+                "method": "unweighted-mse" if stats is None else "gamma-weighted-mse",
+                "scale_percentile": scale_percentile,
                 "mse_clip_depth": mse_clip_depth, "includes_no_clipping_candidate": True,
             },
+            "calibration": {"kind": "none"} if stats is None else stats.summary(),
             "expert_matrices": len(values),
             "rewritten_shards": shards,
             "sqnr_db_mean": round(sum(values) / len(values), 3),
@@ -475,6 +514,8 @@ def compose_mxfp4_experts(
             "size_delta_bytes": size_delta,
             "per_matrix_sqnr_db": sqnr,
         }
+        if stats is not None:
+            stats.verify_unchanged()
         _finish(output, index, weight_map, size_delta, config, MXFP4_REPORT_FILENAME, report)
     return report
 
@@ -581,4 +622,89 @@ def compose_donor_tensors(
             "sha256": digests,
         }
         _finish(output, index, weight_map, size_delta, config, DONOR_REPORT_FILENAME, report)
+    return report
+
+
+def compose_replace_tensors(
+    source_dir: str | Path,
+    donor_dir: str | Path,
+    output_dir: str | Path,
+    tensor_patterns: Sequence[str],
+) -> dict[str, Any]:
+    """Replace selected tensors in place with the donor's same-named tensors.
+
+    Unlike :func:`compose_donor_tensors`, the selection must name exactly the
+    same tensors in both checkpoints, with identical shapes and dtypes. Each
+    replacement stays in its source shard, so the index, tensor sizes, shard
+    layout and ``config.json`` content are unchanged and only the tensor bytes
+    differ. Written tensors are re-read and verified against the donor's bytes.
+    """
+    source, donor, output = Path(source_dir), Path(donor_dir), Path(output_dir)
+    _require_empty_output(source, output)
+    if donor.resolve() == output.resolve():
+        raise ValueError("output_dir must differ from the donor directory")
+    config, index, weight_map = _load_checkpoint(source)
+    donor_map = _validated_weight_map(donor, _read_json(donor / INDEX_FILENAME).get("weight_map"))
+    removed = _select(list(weight_map), tensor_patterns)
+    added = _select(list(donor_map), tensor_patterns)
+    if not removed or not added:
+        raise ValueError(f"Selection matched {len(removed)} source and {len(added)} donor tensors")
+    if removed != added:
+        only_source = sorted(set(removed).difference(added))
+        only_donor = sorted(set(added).difference(removed))
+        raise ValueError(
+            "Source and donor selections differ: "
+            f"only_in_source={len(only_source)} {only_source[:5]}, "
+            f"only_in_donor={len(only_donor)} {only_donor[:5]}"
+        )
+    for name in removed:
+        with (
+            safe_open(str(source / weight_map[name]), "pt") as src,
+            safe_open(str(donor / donor_map[name]), "pt") as don,
+        ):
+            src_slice, don_slice = src.get_slice(name), don.get_slice(name)
+            src_spec = (tuple(src_slice.get_shape()), src_slice.get_dtype())
+            don_spec = (tuple(don_slice.get_shape()), don_slice.get_dtype())
+        if src_spec != don_spec:
+            raise ValueError(f"{name}: source is {src_spec}, donor is {don_spec}")
+
+    replaced = set(removed)
+    touched = sorted({weight_map[name] for name in removed})
+    digests: dict[str, str] = {}
+    changed = 0
+    with locked_output_directory(output, source_dir=source):
+        _prepare_output(source, output, set(touched))
+        for shard in touched:
+            tensors: dict[str, torch.Tensor] = {}
+            with safe_open(str(source / shard), "pt") as handle:
+                for key in handle.keys():  # noqa: SIM118
+                    tensor = handle.get_tensor(key).contiguous()
+                    if key in replaced:
+                        with safe_open(str(donor / donor_map[key]), "pt") as don:
+                            new = don.get_tensor(key).contiguous()
+                        digests[key] = _tensor_sha256(new)
+                        changed += digests[key] != _tensor_sha256(tensor)
+                        tensor = new
+                    tensors[key] = tensor
+            _save_shard(tensors, output / shard)
+        mismatches = []
+        for key in removed:
+            with safe_open(str(output / weight_map[key]), "pt") as handle:
+                if _tensor_sha256(handle.get_tensor(key)) != digests[key]:
+                    mismatches.append(key)
+        if mismatches:
+            raise RuntimeError(f"Replaced tensors changed while writing: {mismatches[:5]}")
+        report = {
+            "operation": "replace-tensors",
+            "source_dir": str(source),
+            "donor_dir": str(donor),
+            "tensor_patterns": list(tensor_patterns),
+            "replaced_tensors": len(removed),
+            "changed_tensors": changed,
+            "identical_tensors": len(removed) - changed,
+            "rewritten_shards": touched,
+            "size_delta_bytes": 0,
+            "sha256": digests,
+        }
+        _finish(output, index, weight_map, 0, config, REPLACE_REPORT_FILENAME, report)
     return report

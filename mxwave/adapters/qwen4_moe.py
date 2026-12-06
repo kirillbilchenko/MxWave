@@ -52,12 +52,19 @@ MTP_EXPERT_BANK_PATTERNS = (rf"{_MTP_LAYER}mlp\.experts\.(?:gate_up_proj|down_pr
 MTP_EXPERT_TARGET_PATTERNS = (
     rf"^{_MTP_MODULE_LAYER}mlp\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)$",
 )
+# Decoder routed experts as emitted by ``mxwave-quantize-experts``; used to swap a
+# recalibrated expert set into an existing checkpoint with ``mxwave-compose
+# replace-tensors``. MTP experts (``mtp.layers``) are deliberately not matched.
+DECODER_EXPERT_TENSOR_PATTERNS = (
+    rf"{_LAYER}mlp\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)\.weight_(?:packed|scale)",
+)
 # Qwen's official FP8 checkpoint stores the n-gram (PLE) table as 128 FP8 shards
 # plus one per-table scale; vLLM selects that layout from ple_embedding_dtype.
 PLE_TABLE_PATTERNS = (r".*\.ple\.ple_embedding\.ngram_embedding\..*",)
 PLE_FP8_TEXT_CONFIG = {"ple_embedding_dtype": "float8_e4m3fn"}
 
 __all__ = [
+    "DECODER_EXPERT_TENSOR_PATTERNS",
     "FP8_LINEAR_MODULE_PATTERNS",
     "FP8_LINEAR_WEIGHT_PATTERNS",
     "FP8_LM_HEAD_MODULE_PATTERNS",

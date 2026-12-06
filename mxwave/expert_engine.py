@@ -23,6 +23,10 @@ import torch
 from safetensors import safe_open
 
 from . import __version__
+from .activation_stats import (
+    ExpertActivationStats,
+    open_expert_activation_stats,
+)
 from .adapters import resolve_expert_layout
 from .checkpoint import (
     _INTEGRITY_SIDECAR_FILENAME,
@@ -106,6 +110,7 @@ class ExpertQuantizationConfig:
     sqnr_rows: int = 16
     source_repository: str | None = None
     source_revision: str | None = None
+    activation_stats: str | Path | None = None
     verbose: bool = True
 
 
@@ -191,6 +196,7 @@ class ExpertQuantizationPlan:
     method: QuantizationMethod
     scale_percentile: float
     mse_clip_depth: int
+    activation_stats: ExpertActivationStats | None = None
 
     @property
     def target_modules(self) -> list[str]:
@@ -239,6 +245,11 @@ class ExpertQuantizationPlan:
         passthrough_count = sum(not tensor.is_expert_bank for tensor in self.tensors)
         if self.method == "rtn":
             policy_description = "adapter-validated routed experts only; RTN baseline"
+        elif self.activation_stats is not None:
+            policy_description = (
+                "adapter-validated routed experts only; activation-weighted (gamma) "
+                "MSE scale-search candidate"
+            )
         else:
             policy_description = (
                 "adapter-validated routed experts only; unweighted-MSE scale-search candidate"
@@ -247,7 +258,7 @@ class ExpertQuantizationPlan:
             "input_format": self.input_format.kind,
             "policy": self.layout.policy_name,
             "policy_description": policy_description,
-            "method": "rtn" if self.method == "rtn" else "unweighted-mse",
+            "method": _method_label(self.method, self.activation_stats),
             "source_shards": len(self.shards),
             "output_shards": len(self.units),
             "source_tensors": len(self.tensors),
@@ -274,7 +285,16 @@ class ExpertQuantizationPlan:
                     ),
                 }
             )
+        if self.activation_stats is not None:
+            summary["calibration"] = self.activation_stats.summary()
         return summary
+
+
+def _method_label(method: QuantizationMethod, stats: ExpertActivationStats | None) -> str:
+    """Return the stable manifest label for the scale-selection method."""
+    if method == "rtn":
+        return "rtn"
+    return "unweighted-mse" if stats is None else "gamma-weighted-mse"
 
 
 def _dtype_bytes(dtype: str) -> int:
@@ -306,10 +326,13 @@ def _scale_search_metadata(
     }
 
 
-def _mse_selection_name(scale_percentile: float, mse_clip_depth: int) -> str:
-    """Return the stable manifest label for one unweighted-MSE search."""
+def _mse_selection_name(
+    scale_percentile: float, mse_clip_depth: int, *, weighted: bool = False
+) -> str:
+    """Return the stable manifest label for one MSE search."""
     percentile = format(scale_percentile, "g")
-    return f"unweighted-mse-p{percentile}-depth{mse_clip_depth}-plus-no-clipping"
+    kind = "gamma-weighted-mse" if weighted else "unweighted-mse"
+    return f"{kind}-p{percentile}-depth{mse_clip_depth}-plus-no-clipping"
 
 
 def _matches_config_pattern(pattern: str, module: str) -> bool:
@@ -337,6 +360,8 @@ def _validate_config_classification(plan: ExpertQuantizationPlan) -> None:
 def _validate_options(cfg: ExpertQuantizationConfig) -> None:
     if cfg.method not in ("rtn", "mse"):
         raise ValueError(f"Unsupported quantization method: {cfg.method}")
+    if cfg.activation_stats is not None and cfg.method != "mse":
+        raise ValueError("activation_stats requires method='mse'; RTN does not use gamma")
     if (
         isinstance(cfg.scale_percentile, bool)
         or not isinstance(cfg.scale_percentile, (int, float))
@@ -479,6 +504,14 @@ def plan_expert_model(cfg: ExpertQuantizationConfig) -> ExpertQuantizationPlan:
                     f"and {source.info.name!r}"
                 )
 
+    activation_stats = (
+        None
+        if cfg.activation_stats is None
+        else open_expert_activation_stats(
+            cfg.activation_stats,
+            {matrix.output_module: matrix.shape[-1] for matrix in layout.iter_logical_matrices()},
+        )
+    )
     units = _build_units(planned, layout, cfg.host_tensor_cap_bytes)
     for matrix in layout.iter_logical_matrices():
         tensor_chunk_rows(
@@ -502,6 +535,7 @@ def plan_expert_model(cfg: ExpertQuantizationConfig) -> ExpertQuantizationPlan:
         method=cfg.method,
         scale_percentile=cfg.scale_percentile,
         mse_clip_depth=cfg.mse_clip_depth,
+        activation_stats=activation_stats,
     )
     _validate_config_classification(plan)
     return plan
@@ -511,11 +545,14 @@ def _quantize_logical_matrix(
     source_slice: Any,
     matrix: LogicalExpertMatrix,
     cfg: ExpertQuantizationConfig,
+    activation_stats: ExpertActivationStats | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     rows, columns = matrix.shape
     packed_result = torch.empty((rows, columns // 2), dtype=torch.uint8)
     scale_result = torch.empty((rows, columns // 32), dtype=torch.uint8)
-    for start, stop, packed, scales in _logical_chunks(source_slice, matrix, cfg):
+    for start, stop, packed, scales in _logical_chunks(
+        source_slice, matrix, cfg, activation_stats
+    ):
         packed_result[start:stop].copy_(packed)
         scale_result[start:stop].copy_(scales)
         del packed, scales
@@ -526,7 +563,15 @@ def _logical_chunks(
     source_slice: Any,
     matrix: LogicalExpertMatrix,
     cfg: ExpertQuantizationConfig,
+    activation_stats: ExpertActivationStats | None = None,
 ) -> Iterator[tuple[int, int, torch.Tensor, torch.Tensor]]:
+    # ``gamma`` is added only for calibrated experts so the call (and the output)
+    # is identical to the unweighted path when no statistics are supplied.
+    gamma_kwargs: dict[str, torch.Tensor] = {}
+    if activation_stats is not None:
+        gamma = activation_stats.gamma(matrix.output_module)
+        if gamma is not None:
+            gamma_kwargs["gamma"] = gamma
     return iter_quantized_row_chunks(
         partial(_read_logical_rows, source_slice, matrix, device=cfg.device),
         partial(
@@ -534,6 +579,7 @@ def _logical_chunks(
             method=cfg.method,
             scale_percentile=cfg.scale_percentile,
             mse_clip_depth=cfg.mse_clip_depth,
+            **gamma_kwargs,
         ),
         rows=matrix.shape[0],
         columns=matrix.shape[1],
@@ -577,8 +623,13 @@ def emit_expert_unit(
     *,
     shards_by_name: dict[str, ShardFile],
     sqnr_results: dict[str, float] | None = None,
+    activation_stats: ExpertActivationStats | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Build one cap-bounded output shard without loading a full expert bank."""
+    """Build one cap-bounded output shard without loading a full expert bank.
+
+    When ``cfg.activation_stats`` is set, pass the validated ``plan.activation_stats``.
+    """
+    _validate_activation_stats_argument(cfg, activation_stats)
     _validate_unit_cap(unit, cfg)
     result: dict[str, torch.Tensor] = {}
     for source in unit.sources:
@@ -598,6 +649,7 @@ def emit_expert_unit(
                         source_slice,
                         matrix,
                         cfg,
+                        activation_stats,
                     )
                     packed_key = f"{matrix.output_module}.weight_packed"
                     scale_key = f"{matrix.output_module}.weight_scale"
@@ -632,6 +684,13 @@ def emit_expert_unit(
     return result
 
 
+def _validate_activation_stats_argument(
+    cfg: ExpertQuantizationConfig, activation_stats: ExpertActivationStats | None
+) -> None:
+    if (cfg.activation_stats is None) != (activation_stats is None):
+        raise ValueError("activation statistics must be passed exactly when cfg.activation_stats is set")
+
+
 def _validate_unit_cap(unit: ExpertQuantizationUnit, cfg: ExpertQuantizationConfig) -> None:
     actual_bytes = sum(source.projected_data_bytes for source in unit.sources)
     if actual_bytes != unit.projected_data_bytes:
@@ -652,8 +711,10 @@ def _atomic_emit_expert_unit(
     integrity_path: Path,
     run_identity_sha256: str,
     integrity_records: dict[str, _ShardIntegrityRecord],
+    activation_stats: ExpertActivationStats | None = None,
 ) -> None:
     """Stream an expert or passthrough unit to disk before its durable rename."""
+    _validate_activation_stats_argument(cfg, activation_stats)
     _validate_unit_cap(unit, cfg)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.incomplete")
     try:
@@ -678,7 +739,7 @@ def _atomic_emit_expert_unit(
                         raise ValueError(f"Expert bank {source.info.name!r} changed shape")
                     for matrix in source.logical_matrices:
                         for _start, _stop, packed, scales in _logical_chunks(
-                            source_slice, matrix, cfg
+                            source_slice, matrix, cfg, activation_stats
                         ):
                             writer.write_u8_chunk(f"{matrix.output_module}.weight_packed", packed)
                             writer.write_u8_chunk(f"{matrix.output_module}.weight_scale", scales)
@@ -820,8 +881,12 @@ def _run_identity(cfg: ExpertQuantizationConfig, plan: ExpertQuantizationPlan) -
         "producer": {"name": "mxwave", "version": __version__},
         "quantization_revision": QUANTIZATION_REVISION,
         "layout_policy": plan.layout.policy_name,
-        "method": "rtn" if cfg.method == "rtn" else "unweighted-mse",
-        "calibration": {"kind": "none"},
+        "method": _method_label(cfg.method, plan.activation_stats),
+        "calibration": (
+            {"kind": "none"}
+            if plan.activation_stats is None
+            else plan.activation_stats.identity()
+        ),
         "tensor_row_chunk_size": cfg.tensor_row_chunk_size,
         "tensor_chunk_max_elements": cfg.tensor_chunk_max_elements,
         "host_tensor_cap_bytes": cfg.host_tensor_cap_bytes,
@@ -872,13 +937,18 @@ def _manifest(
             "producer": {"name": "mxwave", "version": __version__},
             "quantization_revision": QUANTIZATION_REVISION,
             "source": source_identity,
-            "method": "rtn" if cfg.method == "rtn" else "unweighted-mse",
+            "method": _method_label(cfg.method, plan.activation_stats),
             "experimental": True,
             "experimental_scope": (
                 "routed-expert RTN baseline; no activation calibration"
                 if cfg.method == "rtn"
                 else (
                     "routed-expert unweighted-MSE scale-search candidate; no activation calibration"
+                    if plan.activation_stats is None
+                    else (
+                        "routed-expert gamma-weighted-MSE scale-search candidate; experts "
+                        "without activation statistics fall back to unweighted MSE"
+                    )
                 )
             ),
             "weight_scale_selection": (
@@ -887,13 +957,16 @@ def _manifest(
                 else _mse_selection_name(
                     cfg.scale_percentile,
                     cfg.mse_clip_depth,
+                    weighted=plan.activation_stats is not None,
                 )
             ),
             "tensor_row_chunk_size": cfg.tensor_row_chunk_size,
             "tensor_chunk_max_elements": cfg.tensor_chunk_max_elements,
             "activation_quantization": "none",
-            "activation_calibration": None,
-            "gamma_proxy": None,
+            "activation_calibration": (
+                None if plan.activation_stats is None else plan.activation_stats.summary()
+            ),
+            "gamma_proxy": None if plan.activation_stats is None else "rms-max-normalized",
             "required_backends": ["linear=marlin", "moe=marlin"],
             "target_modules": plan.target_modules,
             "ignored_modules": plan.ignored_modules,
@@ -1048,6 +1121,7 @@ def _quantize_expert_model_locked(
                 integrity_path=integrity_path,
                 run_identity_sha256=run_identity_sha256,
                 integrity_records=integrity_records,
+                activation_stats=plan.activation_stats,
             )
             _verify_output_shard(output_path, expected)
             if cfg.verify_sqnr:
@@ -1079,6 +1153,8 @@ def _quantize_expert_model_locked(
             "Shard integrity coverage failed before final assembly: "
             f"missing={missing[:5]}, extra={extra[:5]}"
         )
+    if plan.activation_stats is not None:
+        plan.activation_stats.verify_unchanged()
     manifest = _manifest(
         cfg,
         plan,

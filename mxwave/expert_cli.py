@@ -43,6 +43,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exponent steps below the MSE anchor to evaluate (0-8); ignored by RTN",
     )
     parser.add_argument(
+        "--activation-stats",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Per-expert activation RMS statistics (rms objective) for gamma-weighted MSE "
+            "scale search; requires --method mse. Experts without statistics fall back "
+            "to unweighted MSE and are counted in the manifest"
+        ),
+    )
+    parser.add_argument(
         "--tensor-row-chunk-size",
         type=int,
         default=2048,
@@ -115,6 +125,7 @@ def main(argv: list[str] | None = None) -> int:
         sqnr_rows=args.sqnr_rows,
         source_repository=args.source_repository,
         source_revision=args.source_revision,
+        activation_stats=args.activation_stats,
     )
     try:
         if args.dry_run:

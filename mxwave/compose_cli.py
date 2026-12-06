@@ -9,7 +9,12 @@ from collections.abc import Sequence
 from typing import Any
 
 from .adapters import qwen4_moe
-from .compose import compose_donor_tensors, compose_fp8_linears, compose_mxfp4_experts
+from .compose import (
+    compose_donor_tensors,
+    compose_fp8_linears,
+    compose_mxfp4_experts,
+    compose_replace_tensors,
+)
 
 FP8_PRESETS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "qwen4-attention": (qwen4_moe.FP8_LINEAR_WEIGHT_PATTERNS, qwen4_moe.FP8_LINEAR_MODULE_PATTERNS),
@@ -21,6 +26,9 @@ MXFP4_PRESETS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 }
 DONOR_PRESETS: dict[str, tuple[tuple[str, ...], dict[str, Any]]] = {
     "qwen4-fp8-ple": (qwen4_moe.PLE_TABLE_PATTERNS, qwen4_moe.PLE_FP8_TEXT_CONFIG),
+}
+REPLACE_PRESETS: dict[str, tuple[str, ...]] = {
+    "qwen4-decoder-experts": qwen4_moe.DECODER_EXPERT_TENSOR_PATTERNS,
 }
 
 
@@ -66,6 +74,9 @@ def build_parser() -> argparse.ArgumentParser:
     mx.add_argument("--target-pattern", action="append", default=[],
                     help="Module regex written to the config group (repeatable)")
     mx.add_argument("--device", default="cpu", help="Device for the MSE scale search")
+    mx.add_argument("--activation-stats", default=None, metavar="PATH",
+                    help="Per-expert activation RMS statistics for gamma-weighted MSE; "
+                         "experts without an entry fall back to unweighted MSE")
 
     donor = sub.add_parser(
         "donor-tensors",
@@ -79,6 +90,17 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Full-name regex selecting tensors to swap (repeatable)")
     donor.add_argument("--text-config", action="append", default=[], type=_key_value,
                        metavar="KEY=VALUE", help="Override a text_config field (repeatable)")
+
+    replace = sub.add_parser(
+        "replace-tensors",
+        help="Swap selected tensors in place for the donor's same-named, same-shape tensors",
+    )
+    replace.add_argument("--source-dir", required=True, help="Existing compressed-tensors checkpoint")
+    replace.add_argument("--donor-dir", required=True, help="Checkpoint that supplies the tensors")
+    replace.add_argument("--output-dir", required=True, help="New, empty output directory")
+    replace.add_argument("--preset", choices=sorted(REPLACE_PRESETS), help="Built-in tensor selection")
+    replace.add_argument("--tensor-pattern", action="append", default=[],
+                         help="Full-name regex selecting tensors to replace (repeatable)")
     return parser
 
 
@@ -104,9 +126,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                   file=sys.stderr)
             return 2
         report = compose_mxfp4_experts(
-            args.source_dir, args.output_dir, banks, targets, device=args.device
+            args.source_dir, args.output_dir, banks, targets, device=args.device,
+            activation_stats=args.activation_stats,
         )
         report.pop("per_matrix_sqnr_db")
+    elif args.command == "replace-tensors":
+        patterns = (*(REPLACE_PRESETS[args.preset] if args.preset else ()), *args.tensor_pattern)
+        if not patterns:
+            print("replace-tensors needs --preset or --tensor-pattern", file=sys.stderr)
+            return 2
+        report = compose_replace_tensors(
+            args.source_dir, args.donor_dir, args.output_dir, patterns
+        )
+        report.pop("sha256")
     else:
         patterns, overrides = DONOR_PRESETS[args.preset] if args.preset else ((), {})
         patterns = (*patterns, *args.tensor_pattern)

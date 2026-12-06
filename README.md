@@ -1657,6 +1657,42 @@ published as
 and
 [`Qwen4-35B-A3B-MXFP4-FP8Attn-FP8PLE-MxWave`](https://huggingface.co/kirillbilchenko/Qwen4-35B-A3B-MXFP4-FP8Attn-FP8PLE-MxWave).
 
+#### Activation-calibrated routed experts (optional)
+
+`--activation-stats` weights the MSE scale search of each routed expert by the
+RMS of the activations that expert actually sees. The statistics come from the
+BF16 model served by vLLM. `scripts/qwen4_activation_capture.py` records the
+router's choices and weights in every MoE layer and writes one per-channel
+vector per expert projection. Experts that were never routed during capture
+keep unweighted MSE, and the manifest counts them.
+
+```bash
+# inside the vLLM image, MxWave on PYTHONPATH
+python scripts/qwen4_activation_capture.py prepare-corpus \
+    --model /path/to/Qwen4-35B-A3B --out calib-corpus.jsonl
+python scripts/qwen4_activation_capture.py capture \
+    --model /path/to/Qwen4-35B-A3B --corpus calib-corpus.jsonl \
+    --output qwen4-expert-rms.safetensors
+
+mxwave-quantize-experts --model-dir /path/to/Qwen4-35B-A3B \
+    --output-dir /path/to/experts-calibrated --method mse \
+    --activation-stats qwen4-expert-rms.safetensors
+
+# swap the recalibrated decoder experts into an existing derived checkpoint
+mxwave-compose replace-tensors --preset qwen4-decoder-experts \
+    --source-dir /path/to/Qwen4-35B-A3B-MXFP4-FP8Attn-FP8PLE \
+    --donor-dir /path/to/experts-calibrated \
+    --output-dir /path/to/Qwen4-35B-A3B-MXFP4-FP8Attn-FP8PLE-calibrated
+```
+
+With 256 WikiText-2 train sequences of 512 tokens, the statistics covered 30,036
+of 30,720 decoder expert projections. On WikiText-2 test (167k tokens), the
+calibrated experts reached perplexity 7.7431. Three runs with identical
+uncalibrated weights pooled to 7.7556, so the change is -0.16% (paired z = -2.30;
+the three identical runs differ from each other by |z| <= 1.03). Softened
+statistics (`soften_routed_rms`) did not improve on that: -0.14% and -0.11%. The
+gain is small, but it costs nothing at inference.
+
 ### Experimental precision budgets
 
 `mxwave-precision-budget` builds bounded semantic interventions on top of an
