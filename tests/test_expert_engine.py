@@ -15,6 +15,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from mxwave import expert_cli, expert_engine
+from mxwave.calibration import save_calibration_data
 from mxwave.checkpoint import locked_output_directory
 from mxwave.core import quantize_mxfp4
 from mxwave.expert_cli import build_parser as build_expert_parser
@@ -290,17 +291,11 @@ def test_expert_cli_preserves_rtn_default_and_exposes_tested_mse_search() -> Non
     assert mse.scale_percentile == 98.25
     assert mse.mse_clip_depth == 3
 
-    with pytest.raises(SystemExit):
-        parser.parse_args(
-            [
-                "--model-dir",
-                "source",
-                "--output-dir",
-                "output",
-                "--activation-stats",
-                "removed.safetensors",
-            ]
-        )
+    stats = parser.parse_args(
+        ["--model-dir", "s", "--output-dir", "o", "--activation-stats", "stats.safetensors"]
+    )
+    assert stats.activation_stats == "stats.safetensors"
+    assert default.activation_stats is None
 
 
 def test_expert_cli_forwards_mse_settings(
@@ -816,4 +811,105 @@ def test_host_cap_rejects_an_oversized_bank_before_tensor_reads(tmp_path: Path) 
                 host_tensor_cap_bytes=1024,
                 verbose=False,
             )
+        )
+
+
+_EXPERT_PREFIX = "model.language_model.layers.0.mlp.experts"
+
+
+def _gamma(width: int) -> torch.Tensor:
+    gamma = torch.full((width,), 1e-3)
+    gamma[0::32] = 1.0
+    return gamma
+
+
+def _write_stats(path: Path, modules: dict[str, torch.Tensor]) -> Path:
+    save_calibration_data(path, {"rms": {f"{k}.weight": v for k, v in modules.items()}}, {})
+    return path
+
+
+def _read_output(root: Path, name: str) -> torch.Tensor:
+    index = json.loads((root / "model.safetensors.index.json").read_text())
+    with safe_open(str(root / index["weight_map"][name]), framework="pt") as handle:
+        return handle.get_tensor(name)
+
+
+def _outputs(root: Path) -> dict[str, torch.Tensor]:
+    index = json.loads((root / "model.safetensors.index.json").read_text())
+    return {name: _read_output(root, name) for name in index["weight_map"] if "experts." in name}
+
+
+def test_activation_stats_reach_the_quantizer_and_report_fallbacks(tmp_path: Path) -> None:
+    source = _make_moe_model(tmp_path)
+    gate0, up1 = f"{_EXPERT_PREFIX}.0.gate_proj", f"{_EXPERT_PREFIX}.1.up_proj"
+    stats_path = _write_stats(
+        tmp_path / "stats.safetensors", {gate0: _gamma(64), up1: _gamma(64)}
+    )
+    plain_out, weighted_out = tmp_path / "plain", tmp_path / "weighted"
+    quantize_expert_model(_config(source, plain_out, method="mse"))
+    config = _config(source, weighted_out, method="mse", activation_stats=stats_path)
+    quantize_expert_model(config)
+
+    plain, weighted = _outputs(plain_out), _outputs(weighted_out)
+    bank = _read_output(source, "model.language_model.layers.0.mlp.experts.gate_up_proj")
+    expected = quantize_mxfp4(bank[0, :32], method="mse", mse_clip_depth=4, gamma=_gamma(64))
+    assert torch.equal(weighted[f"{gate0}.weight_packed"], expected[0])
+    assert torch.equal(weighted[f"{gate0}.weight_scale"], expected[1])
+    assert not torch.equal(weighted[f"{gate0}.weight_scale"], plain[f"{gate0}.weight_scale"])
+    fallback = [name for name in plain if not name.startswith((gate0, up1))]
+    assert fallback and all(torch.equal(weighted[n], plain[n]) for n in fallback)
+
+    run = json.loads((weighted_out / "mxwave-run.json").read_text())
+    assert run["method"] == "gamma-weighted-mse"
+    assert run["calibration"]["kind"] == "activation-rms-gamma"
+    assert run["calibration"]["calibrated_targets"] == 2
+    assert run["calibration"]["fallback_targets"] == 4
+    manifest = json.loads((weighted_out / "mxwave-manifest.json").read_text())
+    calibration = manifest["activation_calibration"]
+    assert calibration["sha256"] == run["calibration"]["sha256"]
+    assert (calibration["calibrated_targets"], calibration["fallback_targets"]) == (2, 4)
+    assert manifest["weight_scale_selection"].startswith("gamma-weighted-mse-")
+    assert plan_expert_model(config).summary()["calibration"]["calibrated_targets"] == 2
+
+
+def test_no_activation_stats_output_is_unchanged_and_matches_core(tmp_path: Path) -> None:
+    source = _make_moe_model(tmp_path)
+    out = tmp_path / "out"
+    quantize_expert_model(_config(source, out, method="mse"))
+    bank = _read_output(source, "model.language_model.layers.0.mlp.experts.gate_up_proj")
+    expected = quantize_mxfp4(bank[1, 32:], method="mse", mse_clip_depth=4)
+    assert torch.equal(_read_output(out, f"{_EXPERT_PREFIX}.1.up_proj.weight_packed"), expected[0])
+    assert torch.equal(_read_output(out, f"{_EXPERT_PREFIX}.1.up_proj.weight_scale"), expected[1])
+    run = json.loads((out / "mxwave-run.json").read_text())
+    assert run["method"] == "unweighted-mse" and run["calibration"] == {"kind": "none"}
+    manifest = json.loads((out / "mxwave-manifest.json").read_text())
+    assert manifest["activation_calibration"] is None and manifest["gamma_proxy"] is None
+
+
+def test_activation_stats_require_mse_and_valid_statistics(tmp_path: Path) -> None:
+    source = _make_moe_model(tmp_path)
+    good = _write_stats(tmp_path / "good.safetensors", {f"{_EXPERT_PREFIX}.0.gate_proj": _gamma(64)})
+    with pytest.raises(ValueError, match="requires method='mse'"):
+        plan_expert_model(_config(source, method="rtn", activation_stats=good))
+    unknown = _write_stats(tmp_path / "unknown.safetensors", {f"{_EXPERT_PREFIX}.7.gate_proj": _gamma(64)})
+    with pytest.raises(ValueError, match="match no expert module"):
+        plan_expert_model(_config(source, method="mse", activation_stats=unknown))
+    short = _write_stats(tmp_path / "short.safetensors", {f"{_EXPERT_PREFIX}.0.down_proj": _gamma(64)})
+    with pytest.raises(ValueError, match="has shape"):
+        plan_expert_model(_config(source, method="mse", activation_stats=short))
+    assert expert_cli.main(
+        ["--model-dir", str(source), "--output-dir", str(tmp_path / "o"), "--device", "cpu",
+         "--activation-stats", str(good), "--dry-run"]
+    ) == 1
+
+
+def test_resume_rejects_a_changed_activation_stats_file(tmp_path: Path) -> None:
+    source = _make_moe_model(tmp_path)
+    first = _write_stats(tmp_path / "a.safetensors", {f"{_EXPERT_PREFIX}.0.gate_proj": _gamma(64)})
+    second = _write_stats(tmp_path / "b.safetensors", {f"{_EXPERT_PREFIX}.0.gate_proj": _gamma(64) * 0.5})
+    out = tmp_path / "out"
+    quantize_expert_model(_config(source, out, method="mse", activation_stats=first))
+    with pytest.raises(ValueError, match="Cannot safely resume"):
+        quantize_expert_model(
+            _config(source, out, method="mse", activation_stats=second, resume=True)
         )

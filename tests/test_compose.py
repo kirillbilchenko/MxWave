@@ -13,12 +13,14 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from mxwave.adapters import qwen4_moe
+from mxwave.calibration import save_calibration_data
 from mxwave.compose import (
     FP8_LINEAR_GROUP_NAME,
     MXFP4_EXPERT_GROUP_NAME,
     compose_donor_tensors,
     compose_fp8_linears,
     compose_mxfp4_experts,
+    compose_replace_tensors,
     quantize_fp8_channelwise,
 )
 from mxwave.compose_cli import main
@@ -342,3 +344,183 @@ def test_cli_lm_head_preset_converts_only_the_head(
     assert _read(output, f"{QKV}.weight").dtype == torch.bfloat16
     quantization = json.loads((output / "config.json").read_text())["quantization_config"]
     assert "lm_head" not in quantization["ignore"]
+
+
+def _mtp_gamma(width: int) -> torch.Tensor:
+    gamma = torch.full((width,), 1e-3)
+    gamma[0::32] = 1.0
+    return gamma
+
+
+def test_mxfp4_experts_use_activation_stats_and_report_fallbacks(tmp_path: Path) -> None:
+    source = tmp_path / "src"
+    _write_checkpoint(source)
+    source_tensors = _add_mtp(source)
+    covered = f"{MTP_EXPERTS}.2.up_proj"
+    stats = {
+        f"{covered}.weight": _mtp_gamma(64),
+        "model.language_model.layers.0.mlp.experts.0.gate_proj.weight": _mtp_gamma(64),
+    }
+    stats_path = tmp_path / "stats.safetensors"
+    save_calibration_data(stats_path, {"rms": stats}, {})
+
+    plain = compose_mxfp4_experts(
+        source, tmp_path / "plain", qwen4_moe.MTP_EXPERT_BANK_PATTERNS,
+        qwen4_moe.MTP_EXPERT_TARGET_PATTERNS,
+    )
+    report = compose_mxfp4_experts(
+        source, tmp_path / "out", qwen4_moe.MTP_EXPERT_BANK_PATTERNS,
+        qwen4_moe.MTP_EXPERT_TARGET_PATTERNS, activation_stats=stats_path,
+    )
+    assert plain["calibration"] == {"kind": "none"}
+    assert report["scale_search"]["method"] == "gamma-weighted-mse"
+    assert report["calibration"]["calibrated_targets"] == 1
+    assert report["calibration"]["fallback_targets"] == 11
+    assert report["calibration"]["out_of_scope_stat_tensors"] == 1
+
+    up = source_tensors[f"{MTP_EXPERTS}.gate_up_proj"][2, 32:]
+    expected = quantize_mxfp4(up, method="mse", mse_clip_depth=4, gamma=_mtp_gamma(64))
+    assert torch.equal(_read(tmp_path / "out", f"{covered}.weight_packed"), expected[0])
+    assert torch.equal(_read(tmp_path / "out", f"{covered}.weight_scale"), expected[1])
+    assert not torch.equal(
+        _read(tmp_path / "out", f"{covered}.weight_scale"),
+        _read(tmp_path / "plain", f"{covered}.weight_scale"),
+    )
+    other = f"{MTP_EXPERTS}.0.gate_proj.weight_scale"
+    assert torch.equal(_read(tmp_path / "out", other), _read(tmp_path / "plain", other))
+
+
+def test_mxfp4_experts_reject_stats_for_unknown_mtp_experts(tmp_path: Path) -> None:
+    source = tmp_path / "src"
+    _write_checkpoint(source)
+    _add_mtp(source)
+    stats_path = tmp_path / "stats.safetensors"
+    save_calibration_data(
+        stats_path, {"rms": {f"{MTP_EXPERTS}.9.up_proj.weight": _mtp_gamma(64)}}, {}
+    )
+    with pytest.raises(ValueError, match="match no expert module"):
+        compose_mxfp4_experts(
+            source, tmp_path / "out", qwen4_moe.MTP_EXPERT_BANK_PATTERNS,
+            qwen4_moe.MTP_EXPERT_TARGET_PATTERNS, activation_stats=stats_path,
+        )
+    assert not (tmp_path / "out").exists()
+
+
+DECODER_EXPERTS = "model.language_model.layers.{layer}.mlp.experts"
+
+
+def _write_expert_checkpoint(
+    root: Path, seed: int, *, drop: str | None = None, dtype_swap: str | None = None,
+    reshape: str | None = None,
+) -> dict[str, torch.Tensor]:
+    """Two decoder layers of packed MXFP4 experts (one shard each) plus unrelated tensors."""
+    root.mkdir()
+    generator = torch.Generator().manual_seed(seed)
+    shards: dict[str, dict[str, torch.Tensor]] = {}
+    for layer in range(2):
+        tensors: dict[str, torch.Tensor] = {}
+        for expert in range(2):
+            for projection in ("gate_proj", "up_proj", "down_proj"):
+                module = f"{DECODER_EXPERTS.format(layer=layer)}.{expert}.{projection}"
+                tensors[f"{module}.weight_packed"] = torch.randint(
+                    0, 255, (8, 16), generator=generator, dtype=torch.uint8
+                )
+                tensors[f"{module}.weight_scale"] = torch.randint(
+                    100, 130, (8, 1), generator=generator, dtype=torch.uint8
+                )
+        shards[f"model-{layer}.safetensors"] = tensors
+    shards["model-0.safetensors"]["model.language_model.layers.0.mlp.gate.weight"] = torch.zeros(
+        2, 4, dtype=torch.bfloat16
+    )
+    shards["model-0.safetensors"]["mtp.layers.0.mlp.experts.0.up_proj.weight_packed"] = (
+        torch.ones(8, 16, dtype=torch.uint8)
+    )
+    weight_map: dict[str, str] = {}
+    flat: dict[str, torch.Tensor] = {}
+    for name, tensors in shards.items():
+        if drop is not None:
+            tensors.pop(drop, None)
+        if dtype_swap in tensors:
+            tensors[dtype_swap] = tensors[dtype_swap].to(torch.int8)
+        if reshape in tensors:
+            tensors[reshape] = tensors[reshape].reshape(16, 8)
+        save_file(tensors, str(root / name))
+        weight_map.update(dict.fromkeys(tensors, name))
+        flat.update(tensors)
+    (root / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": 1}, "weight_map": weight_map})
+    )
+    (root / "config.json").write_text(json.dumps({
+        "quantization_config": {"quant_method": "compressed-tensors", "ignore": []},
+        "text_config": {"hidden_size": 4},
+    }))
+    (root / "tokenizer_config.json").write_text("{}")
+    return flat
+
+
+def _shard_1_keys(root: Path) -> set[str]:
+    index = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
+    return {name for name, shard in index.items() if shard == "model-1.safetensors"}
+
+
+def test_replace_tensors_swaps_only_decoder_expert_tensors_in_place(tmp_path: Path) -> None:
+    source, donor, output = tmp_path / "src", tmp_path / "donor", tmp_path / "out"
+    old = _write_expert_checkpoint(source, seed=0)
+    new = _write_expert_checkpoint(donor, seed=1)
+    # One donor tensor is identical so the report separates changed from identical.
+    same = f"{DECODER_EXPERTS.format(layer=1)}.1.down_proj.weight_scale"
+    shard = {k: v for k, v in new.items() if k in _shard_1_keys(donor)}
+    shard[same] = old[same]
+    save_file(shard, str(donor / "model-1.safetensors"))
+    new[same] = old[same]
+
+    report = compose_replace_tensors(source, donor, output, qwen4_moe.DECODER_EXPERT_TENSOR_PATTERNS)
+    assert report["replaced_tensors"] == 24 and report["identical_tensors"] == 1
+    assert report["changed_tensors"] == 23
+    assert report["rewritten_shards"] == ["model-0.safetensors", "model-1.safetensors"]
+    assert report["size_delta_bytes"] == 0
+
+    for name, tensor in new.items():
+        if name.startswith("model.language_model.layers") and ".experts." in name:
+            assert torch.equal(_read(output, name), tensor), name
+    # Non-expert tensors, including MTP experts, keep the source bytes.
+    for name in ("model.language_model.layers.0.mlp.gate.weight",
+                 "mtp.layers.0.mlp.experts.0.up_proj.weight_packed"):
+        assert torch.equal(_read(output, name), old[name])
+    assert (json.loads((output / "model.safetensors.index.json").read_text())
+            == json.loads((source / "model.safetensors.index.json").read_text()))
+    assert json.loads((output / "config.json").read_text()) == json.loads(
+        (source / "config.json").read_text()
+    )
+    assert (output / "mxwave-replace-tensors.json").is_file()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"drop": f"{DECODER_EXPERTS.format(layer=1)}.0.up_proj.weight_scale"}, "selections differ"),
+        ({"dtype_swap": f"{DECODER_EXPERTS.format(layer=0)}.0.up_proj.weight_scale"}, "donor is"),
+        ({"reshape": f"{DECODER_EXPERTS.format(layer=0)}.1.down_proj.weight_packed"}, "donor is"),
+    ],
+)
+def test_replace_tensors_requires_identical_names_shapes_and_dtypes(
+    tmp_path: Path, kwargs: dict[str, str], message: str
+) -> None:
+    source, donor, output = tmp_path / "src", tmp_path / "donor", tmp_path / "out"
+    _write_expert_checkpoint(source, seed=0)
+    _write_expert_checkpoint(donor, seed=1, **kwargs)
+    with pytest.raises(ValueError, match=message):
+        compose_replace_tensors(source, donor, output, qwen4_moe.DECODER_EXPERT_TENSOR_PATTERNS)
+    assert not output.exists() or not any(output.iterdir())
+
+
+def test_cli_replace_tensors_preset(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    source, donor = tmp_path / "src", tmp_path / "donor"
+    _write_expert_checkpoint(source, seed=0)
+    _write_expert_checkpoint(donor, seed=1)
+    assert main(["replace-tensors", "--source-dir", str(source), "--donor-dir", str(donor),
+                 "--output-dir", str(tmp_path / "out"), "--preset", "qwen4-decoder-experts"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["replaced_tensors"] == 24 and "sha256" not in report
+    assert main(["replace-tensors", "--source-dir", str(source), "--donor-dir", str(donor),
+                 "--output-dir", str(tmp_path / "x")]) == 2
