@@ -105,6 +105,16 @@ def _temporary(x: torch.Tensor) -> torch.Tensor:
     return _SCRATCH[key]
 
 
+def _attrs(value: Any) -> dict[str, Any]:
+    """List instance attributes, including ``__slots__`` (newer vLLM uses slotted dataclasses)."""
+    out = dict(getattr(value, "__dict__", {}))
+    for klass in type(value).__mro__:
+        for name in getattr(klass, "__slots__", ()):
+            if isinstance(name, str) and name not in out and hasattr(value, name):
+                out[name] = getattr(value, name)
+    return out
+
+
 def _replace_config_scales(method: Any, old: torch.Tensor, replacement: torch.Tensor) -> int:
     """Replace every shared/cloned quant descriptor without retaining the expanded tensor."""
     queue, seen, count = [method.moe_quant_config, method.moe_kernel], set(), 0
@@ -123,7 +133,7 @@ def _replace_config_scales(method: Any, old: torch.Tensor, replacement: torch.Te
         elif isinstance(value, (tuple, list)):
             queue.extend(value)
         elif type(value).__module__.startswith("vllm.model_executor.layers.fused_moe"):
-            for key, child in vars(value).items():
+            for key, child in _attrs(value).items():
                 if key == "scale" and isinstance(child, torch.Tensor) and child.data_ptr() == pointer:
                     setattr(value, key, replacement)
                     count += 1

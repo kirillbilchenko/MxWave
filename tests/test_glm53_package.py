@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import re
 import subprocess
 import sys
 import tarfile
@@ -158,6 +159,51 @@ def test_doctor_requires_pinned_vllm(monkeypatch):
     result = cli.doctor()
     assert result["status"] == "failed"
     assert "vllm==0.32.0" in result["errors"][0]
+
+
+NIGHTLY = "0.35.0rc1.dev290+gf8d351340"
+
+
+def test_doctor_accepts_reviewed_nightly(monkeypatch):
+    from mxwave_glm53 import plugin
+
+    monkeypatch.setattr(cli.importlib.metadata, "version", lambda name: NIGHTLY)
+    monkeypatch.setattr(cli, "check_upstream", dict)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cli.platform, "machine", lambda: "aarch64")
+    result = cli.doctor()
+    assert result["errors"] == [] and result["upstream_contract_verified"]
+    assert set(plugin.reviewed_upstreams()) == {"0.32.0", NIGHTLY}
+
+
+def test_upstream_check_uses_the_installed_release_digests(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from mxwave_glm53 import plugin
+
+    reviewed = plugin.reviewed_upstreams()
+    for name in reviewed[NIGHTLY]["files"]:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("changed")
+    origin = str(tmp_path / "vllm/__init__.py")
+    monkeypatch.setattr(plugin.importlib.util, "find_spec", lambda name: SimpleNamespace(
+        origin=origin))
+    monkeypatch.setattr(plugin.importlib.metadata, "version", lambda name: NIGHTLY)
+    with pytest.raises(RuntimeError, match=re.escape(f"differ from reviewed {NIGHTLY}:")):
+        plugin.check_upstream()
+    monkeypatch.setattr(plugin.importlib.metadata, "version", lambda name: "0.33.0")
+    with pytest.raises(RuntimeError, match="vllm==0.32.0 or vllm=="):
+        plugin.check_upstream()
+
+
+def test_reviewed_releases_share_files_and_marlin_digests():
+    from mxwave_glm53 import plugin
+    from mxwave_glm53._runtime.kda_mxfp8_runtime import MARLIN_SHA256
+
+    reviewed = plugin.reviewed_upstreams()
+    marlin = "vllm/model_executor/layers/quantization/utils/marlin_utils_fp8.py"
+    assert len({frozenset(entry["files"]) for entry in reviewed.values()}) == 1
+    assert MARLIN_SHA256 == {name: entry["files"][marlin] for name, entry in reviewed.items()}
 
 
 def test_packaged_mxfp8_recipe_matches_original():
