@@ -377,7 +377,7 @@ def test_sparse_helpers_equal_original_behavior():
 
 
 def run_prepare_layer(monkeypatch, tmp_path, corrupt_decodes: int, layers: int = 1,
-                      raws: list[np.ndarray] | None = None):
+                      raws: list[np.ndarray] | None = None, layer_name: str | None = None):
     """Drive the real prepare_layer on CPU with a fake native decoder."""
     import model_plugin as mp
 
@@ -403,10 +403,13 @@ def run_prepare_layer(monkeypatch, tmp_path, corrupt_decodes: int, layers: int =
     monkeypatch.setattr(mp, "_replace_config_scales", lambda *a: 1)
     monkeypatch.setattr(mp, "_STORAGE", {})
     monkeypatch.setattr(mp, "_LAYERS", [])
-    method = SimpleNamespace(use_cutlass_mxfp4=False, moe=SimpleNamespace(layer_name="L"))
+    moe = SimpleNamespace() if layer_name else SimpleNamespace(layer_name="L")
+    method = SimpleNamespace(use_cutlass_mxfp4=False, moe=moe)
     kept = []  # the real model keeps every layer (and its replacement parameters) alive
     for n in range(layers):
         layer = torch.nn.Module()
+        if layer_name:
+            layer.layer_name = layer_name  # later vLLM: the routed-experts module owns the name
         kept.append(layer)
         for k, name in enumerate(("w13_weight_scale", "w2_weight_scale")):
             data = raws[2 * n + k] if raws else make_raw(seed=len(name) + 7 * n)
@@ -414,6 +417,12 @@ def run_prepare_layer(monkeypatch, tmp_path, corrupt_decodes: int, layers: int =
             setattr(layer, name, torch.nn.Parameter(raw, requires_grad=False))
         mp.prepare_layer(method, layer, "aligned")
     return layer, decodes
+
+
+def test_prepare_layer_labels_layer_from_routed_experts_name(tmp_path, monkeypatch, capsys):
+    run_prepare_layer(monkeypatch, tmp_path, 0, layer_name="model.layers.3.mlp.experts")
+    out = capsys.readouterr().out
+    assert "MxWave expert scales prepared: model.layers.3.mlp.experts (aligned)" in out
 
 
 def test_prepare_layer_cache_hit_and_gpu_check_fallback(tmp_path, monkeypatch, capsys):

@@ -136,7 +136,10 @@ def prepare_layer(method: Any, layer: torch.nn.Module, mode: str) -> None:
     """After stock repacking, qualify each whole scale tensor and release eligible raw storage."""
     if method.use_cutlass_mxfp4:
         raise ValueError("The exact-scale pilot requires the Marlin MoE backend")
-    label = getattr(layer, "prefix", getattr(method.moe, "layer_name", "unknown"))
+    # vLLM 0.32 names the layer by `prefix`; later versions by `layer_name` on the
+    # routed-experts module.
+    label = (getattr(layer, "prefix", None) or getattr(layer, "layer_name", None)
+             or getattr(method.moe, "layer_name", None) or "unknown")
     entry: dict[str, Any] = {"layer": str(label), "mode": mode, "scales": []}
     for name in ("w13_weight_scale", "w2_weight_scale"):
         raw = getattr(layer, name)
