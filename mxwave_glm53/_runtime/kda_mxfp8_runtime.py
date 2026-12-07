@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import hashlib
+import importlib.metadata
 import inspect
 import json
 import os
@@ -17,7 +18,12 @@ import torch
 
 from .kda_mxfp8_roundtrip import numpy_reference, roundtrip
 
-MARLIN_SHA256 = "a5cc60882dc32851b2cb7d573e2b28980319a99ef816fd6ed9925b6fabfffd9a"
+# Reviewed marlin_utils_fp8.py source per vLLM release; both keep the W8A16 path used here.
+MARLIN_SHA256 = {
+    "0.32.0": "a5cc60882dc32851b2cb7d573e2b28980319a99ef816fd6ed9925b6fabfffd9a",
+    "0.35.0rc1.dev290+gf8d351340":
+        "586af0de3d78035d8d610cfd4ad92335ce2bf63fde2fe32cfa1a4267bd6435dc",
+}
 
 
 def digest(value: torch.Tensor) -> str:
@@ -103,7 +109,8 @@ def install(model: torch.nn.Module, reference_path: Path, output: Path) -> dict[
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Convert weights before capturing graphs")
     source = Path(inspect.getfile(marlin_utils_fp8))
-    if hashlib.sha256(source.read_bytes()).hexdigest() != MARLIN_SHA256:
+    marlin_sha256 = hashlib.sha256(source.read_bytes()).hexdigest()
+    if marlin_sha256 != MARLIN_SHA256.get(importlib.metadata.version("vllm")):
         raise ValueError("Installed MXFP8 helper changed from the reviewed source")
     rank = get_tensor_model_parallel_rank()
     reference_bytes = reference_path.read_bytes()
@@ -115,7 +122,7 @@ def install(model: torch.nn.Module, reference_path: Path, output: Path) -> dict[
         raise ValueError("Require exact coverage of the already measured KDA rounding")
     report: dict[str, Any] = {
         "status": "running", "rank": rank, "started_epoch": time.time(),
-        "marlin_source_sha256": MARLIN_SHA256,
+        "marlin_source_sha256": marlin_sha256,
         "rounding_reference_sha256": hashlib.sha256(reference_bytes).hexdigest(),
         "layers": [], "cuda_allocated_before": torch.cuda.memory_allocated(),
         "actual_MXFP8_W8A16": True, "checkpoint_files_changed": False,

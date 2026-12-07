@@ -52,6 +52,15 @@ the wheel with `--no-deps`. It does not upgrade Torch or vLLM. The native archiv
 contains three pinned libraries, licenses and build sources, without model weights.
 Library hashes are checked again before native loading.
 
+The plugin also accepts one reviewed nightly,
+`vllm/vllm-openai:nightly-f8d35134050854e7f3fabae9d16a070d98132e05`
+(`0.35.0rc1.dev290+gf8d351340`). To use it, change the Dockerfile base image.
+On DGX Spark TP2 its prompt logprobs matched 0.32.0 within the run-to-run noise
+of each version (top-1 agreement 75/76), and decode ran 1–4% faster.
+`mxwave-glm53 doctor` and the plugin check the installed vLLM version and the
+source hashes of the wrapped files against `mxwave_glm53/upstream-contract.json`.
+Any other version or changed source fails closed.
+
 ## 2. Download public inputs
 
 Using the Hugging Face CLI, download these exact revisions on each node, or

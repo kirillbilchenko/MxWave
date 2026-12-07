@@ -7,26 +7,35 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+from typing import Any
 
-from .bundle import PINNED_ASSETS, VLLM_VERSION, digest, verify_bundle
+from .bundle import PINNED_ASSETS, digest, verify_bundle
 
 _ACTIVE: tuple[str, ...] | None = None
+
+
+def reviewed_upstreams() -> dict[str, dict[str, Any]]:
+    """Return each reviewed vLLM release with the source digests its wrappers rely on."""
+    contract = json.loads(Path(__file__).with_name("upstream-contract.json").read_bytes())
+    return {entry["vllm"]: entry for entry in contract["reviewed"]}
 
 
 def check_upstream() -> dict[str, str]:
     """Check the exact upstream API implementation before wrapping internal methods."""
     version = importlib.metadata.version("vllm")
-    if version != VLLM_VERSION:
-        raise RuntimeError(f"mxwave-glm53 requires vllm=={VLLM_VERSION}; found {version}")
+    reviewed = reviewed_upstreams()
+    if version not in reviewed:
+        allowed = " or ".join(f"vllm=={name}" for name in reviewed)
+        raise RuntimeError(f"mxwave-glm53 requires {allowed}; found {version}")
     spec = importlib.util.find_spec("vllm")
     if spec is None or spec.origin is None:
         raise RuntimeError("Cannot locate installed vLLM")
     root = Path(spec.origin).parent.parent
-    contract = json.loads(Path(__file__).with_name("upstream-contract.json").read_bytes())
-    actual = {name: digest(root / name) for name in contract["files"]}
-    if actual != contract["files"]:
-        changed = [name for name in actual if actual[name] != contract["files"][name]]
-        raise RuntimeError(f"Installed vLLM internals differ from reviewed 0.32.0: {changed}")
+    expected = reviewed[version]["files"]
+    actual = {name: digest(root / name) for name in expected}
+    if actual != expected:
+        changed = [name for name in actual if actual[name] != expected[name]]
+        raise RuntimeError(f"Installed vLLM internals differ from reviewed {version}: {changed}")
     return actual
 
 

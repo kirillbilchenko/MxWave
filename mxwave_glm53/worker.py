@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import importlib.metadata
 import json
 import os
 from pathlib import Path
@@ -18,7 +19,7 @@ def snapshot(worker: Any) -> dict[str, Any]:
 
     head = worker.model_runner.model.language_model.lm_head
     return {
-        "rank": get_tensor_model_parallel_rank(), "vllm": "0.32.0",
+        "rank": get_tensor_model_parallel_rank(), "vllm": importlib.metadata.version("vllm"),
         "cuda_allocated_bytes": torch.cuda.memory_allocated(),
         "cuda_reserved_bytes": torch.cuda.memory_reserved(),
         "cuda_peak_allocated_bytes": torch.cuda.max_memory_allocated(),

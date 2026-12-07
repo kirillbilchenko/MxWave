@@ -15,12 +15,12 @@ from typing import Any
 from .assets import build_bundle, install_bundle, prepare_pretrained_drafter, verify_model
 from .bundle import (
     MODEL_FILES,
-    VLLM_VERSION,
     prepare_bundle,
     verify_bundle,
     verify_files,
 )
 from .drafter import prepare_drafter, verify_drafter
+from .plugin import check_upstream, reviewed_upstreams
 
 
 def doctor(bundle: Path | None = None, *, gpu: bool = False) -> dict[str, Any]:
@@ -32,14 +32,14 @@ def doctor(bundle: Path | None = None, *, gpu: bool = False) -> dict[str, Any]:
         except importlib.metadata.PackageNotFoundError:
             versions[name] = None
     errors = []
-    if versions["vllm"] != VLLM_VERSION:
-        errors.append(f"Require vllm=={VLLM_VERSION}; found {versions['vllm']}")
+    reviewed = reviewed_upstreams()
+    if versions["vllm"] not in reviewed:
+        allowed = " or ".join(f"vllm=={name}" for name in reviewed)
+        errors.append(f"Require {allowed}; found {versions['vllm']}")
     if platform.system() != "Linux" or platform.machine() not in ("aarch64", "arm64"):
         errors.append("This native bundle targets Linux ARM64 on DGX Spark (SM121)")
     upstream_checked = False
-    if versions["vllm"] == VLLM_VERSION:
-        from .plugin import check_upstream
-
+    if versions["vllm"] in reviewed:
         try:
             check_upstream()
             upstream_checked = True

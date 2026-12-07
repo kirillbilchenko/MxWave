@@ -941,3 +941,24 @@ def test_check_sparse_structure_direct():
     escaped = np.flatnonzero(swapped >> 30 == 3)
     swapped[escaped[0]], swapped[escaped[1]] = swapped[escaped[1]], swapped[escaped[0]]
     assert not scale_tiles.check_sparse_structure(swapped, n)
+
+
+def test_replace_config_scales_walks_slotted_descriptors():
+    """Newer vLLM declares its MoE quant descriptors as slotted dataclasses."""
+    import dataclasses
+
+    import model_plugin as mp
+
+    @dataclasses.dataclass(slots=True)
+    class Desc:
+        scale: Any
+        inner: Any = None
+
+    Desc.__module__ = "vllm.model_executor.layers.fused_moe.config"
+    old, new = torch.zeros(4), torch.ones(4)
+    inner = Desc(old)
+    outer = Desc(torch.zeros(2), inner)
+    method = SimpleNamespace(moe_quant_config=outer, moe_kernel=[Desc(old)])
+    assert not hasattr(inner, "__dict__")
+    assert mp._replace_config_scales(method, old, new) == 2
+    assert inner.scale is new and method.moe_kernel[0].scale is new and outer.scale is not new
