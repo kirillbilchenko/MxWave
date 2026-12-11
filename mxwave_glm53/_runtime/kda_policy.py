@@ -74,3 +74,42 @@ def load_policy(source: Path) -> dict[str, Target]:
     if len(result) != 68:
         raise ValueError("Expected exactly 34 base KDA input/output pairs")
     return result
+
+
+ONLINE_SCHEMES: dict[str, Any] = {
+    # Weight-only (BF16 activations), like the default MXFP8 W8A16 route.
+    "mxfp4": {"weight": "mxfp4", "activation": None},
+    "nvfp4": "nvfp4_weight_only",
+    "mxfp8": {"weight": "mxfp8", "activation": None},
+}
+
+
+def online_targets(config: dict[str, Any], scheme: str) -> dict[str, Any]:
+    """Return vLLM online-quantization targets covering exactly the fused KDA projections.
+
+    Experimental: lets upstream online quantization own the 68 KDA matrices instead of the
+    audited in-memory MXFP8 conversion. MLA layers share the `o_proj` name, so the pattern
+    lists the KDA layer indices explicitly.
+    """
+    if scheme not in ONLINE_SCHEMES:
+        raise ValueError(f"Unknown KDA online scheme: {scheme}")
+    layers = sorted({t.layer for t in targets_from_config(config).values()})
+    pattern = (r"re:.*\.layers\.(?:" + "|".join(map(str, layers))
+               + r")\.self_attn\.(?:in_proj_qkvbfg_a|o_proj)$")
+    return {pattern: ONLINE_SCHEMES[scheme]}
+
+
+def mla_online_targets(config: dict[str, Any], scheme: str) -> dict[str, Any]:
+    """Return vLLM online-quantization targets for the MLA query/output projections.
+
+    Experimental. `kv_b_proj` is left in BF16: on CUDA, MLA decode dequantizes it into the
+    absorbed W_UK/W_UV matrices, so quantizing it saves no bandwidth and only adds error.
+    """
+    if scheme not in ONLINE_SCHEMES:
+        raise ValueError(f"Unknown MLA online scheme: {scheme}")
+    targets_from_config(config)  # validates the explicit KDA/MLA layer metadata
+    text = config["text_config"]
+    layers = text["linear_attn_config"]["full_attn_layers"]
+    pattern = (r"re:.*\.layers\.(?:" + "|".join(map(str, layers))
+               + r")\.self_attn\.(?:fused_qkv_a_proj|q_b_proj|o_proj)$")
+    return {pattern: ONLINE_SCHEMES[scheme]}
