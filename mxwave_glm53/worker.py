@@ -36,6 +36,28 @@ def snapshot(worker: Any) -> dict[str, Any]:
     }
 
 
+def online_report(model: Any, output: Path, require_quantized: bool = True) -> dict[str, Any]:
+    """Record which upstream method owns each KDA matrix when online quantization is used."""
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    from ._runtime.kda_policy import load_policy
+
+    targets = load_policy(Path(os.environ["MXWAVE_GLM53_MODEL"]))
+    modules = dict(model.named_modules())
+    methods = {name: type(modules[name].quant_method).__name__ for name in targets}
+    unquantized = [n for n in targets
+                   if type(modules[n].quant_method) is UnquantizedLinearMethod]
+    failed = require_quantized and bool(unquantized)
+    report = {"status": "failed" if failed else "complete",
+              "mode": "online" if require_quantized else "bf16-reference",
+              "methods": methods, "unquantized": unquantized,
+              "full_model_KL_qualified": False}
+    output.write_text(json.dumps(report, indent=2) + "\n")
+    if failed:
+        raise RuntimeError(f"Online KDA targets left {len(unquantized)} matrices in BF16")
+    return report
+
+
 def install_worker() -> None:
     """Attach startup preparation without altering files inside the vLLM installation."""
     import torch
@@ -61,6 +83,11 @@ def install_worker() -> None:
         reports = Path(os.environ["MXWAVE_GLM53_REPORTS"])
         reports.mkdir(parents=True, exist_ok=True)
         report_path = reports / f"kda-rank{get_tensor_model_parallel_rank()}.json"
+        mode = os.environ.get("MXWAVE_GLM53_KDA_MODE", "mxfp8")
+        if mode in ("online", "off"):
+            worker._mxwave_kda_report = online_report(
+                worker.model_runner.model, report_path, require_quantized=mode == "online")
+            return result
         before = torch.get_default_dtype()
         try:
             torch.set_default_dtype(torch.bfloat16)

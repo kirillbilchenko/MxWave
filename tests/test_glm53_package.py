@@ -281,3 +281,35 @@ def test_packaged_drafter_quantizer_matches_measured_conversion():
     actual, actual_scales = packaged(value)
     assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
     assert torch.equal(actual_scales, scales)
+
+
+def _glm_layer_config() -> dict[str, object]:
+    kinds = ["deepseek_sparse_attention" if i % 4 == 3 else "linear_attention" for i in range(45)]
+    return {"text_config": {
+        "layer_types": kinds, "num_hidden_layers": 45, "hidden_size": 4096,
+        "linear_attn_config": {
+            "kda_layers": [i for i, k in enumerate(kinds) if k == "linear_attention"],
+            "full_attn_layers": [i for i, k in enumerate(kinds) if k != "linear_attention"],
+            "num_heads": 32, "head_dim": 128,
+        },
+    }}
+
+
+def test_online_attention_targets_split_kda_and_mla_projections():
+    from mxwave_glm53._runtime.kda_policy import mla_online_targets, online_targets
+
+    config = _glm_layer_config()
+    ((kda, kda_scheme),) = online_targets(config, "nvfp4").items()
+    ((mla, mla_scheme),) = mla_online_targets(config, "nvfp4").items()
+    assert kda_scheme == mla_scheme == "nvfp4_weight_only"
+    kda_re, mla_re = re.compile(kda[3:]), re.compile(mla[3:])
+    names = {f"language_model.model.layers.{i}.self_attn.{p}": i
+             for i in range(45)
+             for p in ("in_proj_qkvbfg_a", "o_proj", "fused_qkv_a_proj", "q_b_proj", "kv_b_proj")}
+    kda_hits = {n for n in names if kda_re.match(n)}
+    mla_hits = {n for n in names if mla_re.match(n)}
+    assert len(kda_hits) == 68 and all(names[n] % 4 != 3 for n in kda_hits)
+    assert len(mla_hits) == 33 and all(names[n] % 4 == 3 for n in mla_hits)
+    assert not any(n.endswith("kv_b_proj") for n in mla_hits), "Absorbed kv_b must stay BF16"
+    with pytest.raises(ValueError, match="Unknown MLA"):
+        mla_online_targets(config, "int4")

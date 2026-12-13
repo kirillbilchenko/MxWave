@@ -82,6 +82,10 @@ def launch_command(args: argparse.Namespace) -> tuple[list[str], dict[str, str]]
     loader_memory_mib = getattr(args, "loader_memory_mib", 3072)
     loader_concurrency = getattr(args, "loader_concurrency", 8)
     draft_attention_backend = getattr(args, "draft_attention_backend", "TRITON_ATTN")
+    kda_quant = getattr(args, "kda_quant", "mxfp8-audited")
+    mla_quant = getattr(args, "mla_quant", "bf16")
+    draft_head_quant = getattr(args, "draft_lm_head_quant", None)
+    extra_targets = json.loads(getattr(args, "extra_quant_targets", None) or "{}")
     if (not 1 <= max_seqs <= 32 or prefill_budget < max_seqs
             or not graph_sizes or sorted(set(graph_sizes)) != graph_sizes
             or graph_sizes[0] < 1 or graph_sizes[-1] > 32
@@ -89,7 +93,8 @@ def launch_command(args: argparse.Namespace) -> tuple[list[str], dict[str, str]]
             or not 0 < utilization <= 1 or block_size < 1
             or load_format not in ("auto", "runai_streamer")
             or draft_attention_backend not in ("auto", "TRITON_ATTN", "FLASHINFER")
-            or loader_memory_mib < 1 or loader_concurrency < 1):
+            or loader_memory_mib < 1 or loader_concurrency < 1
+            or not isinstance(extra_targets, dict)):
         raise ValueError("Invalid serving capacity, graph sizes or vocabulary mode")
     verify_bundle(args.bundle)
     verify_files(args.model, MODEL_FILES)
@@ -109,6 +114,8 @@ def launch_command(args: argparse.Namespace) -> tuple[list[str], dict[str, str]]
     }
     if draft_attention_backend != "auto":
         spec["attention_backend"] = draft_attention_backend
+    if draft_head_quant is not None:
+        spec["draft_lm_head_quantization"] = draft_head_quant
     compile_config = {
         "mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY",
         "cudagraph_capture_sizes": graph_sizes, "max_cudagraph_capture_size": graph_sizes[-1],
@@ -140,6 +147,18 @@ def launch_command(args: argparse.Namespace) -> tuple[list[str], dict[str, str]]
     if args.node_rank == 1:
         command.append("--headless")
     command += ["--load-format", load_format]
+    targets: dict[str, object] = {}
+    if kda_quant not in ("mxfp8-audited", "bf16") or mla_quant != "bf16":
+        from ._runtime.kda_policy import mla_online_targets, online_targets
+
+        model_config = json.loads((args.model / "config.json").read_bytes())
+        if kda_quant not in ("mxfp8-audited", "bf16"):
+            targets.update(online_targets(model_config, kda_quant))
+        if mla_quant != "bf16":
+            targets.update(mla_online_targets(model_config, mla_quant))
+    targets.update(extra_targets)
+    if targets:
+        command += ["--quantization-config", json.dumps({"targets": targets})]
     if load_format == "runai_streamer":
         command += ["--model-loader-extra-config", json.dumps({
             "memory_limit": loader_memory_mib * 1024**2, "concurrency": loader_concurrency,
@@ -151,6 +170,7 @@ def launch_command(args: argparse.Namespace) -> tuple[list[str], dict[str, str]]
         "MXWAVE_GLM53_DRAFTER": str(args.drafter.resolve()),
         "MXWAVE_GLM53_REPORTS": str(args.reports.resolve()),
         "MXWAVE_GLM53_VOCAB_MODE": vocab_mode,
+        "MXWAVE_GLM53_KDA_MODE": {"mxfp8-audited": "mxfp8", "bf16": "off"}.get(kda_quant, "online"),
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn", "CUBLAS_WORKSPACE_CONFIG": ":4096:8",
     }
     return command, env
@@ -207,6 +227,15 @@ def main() -> None:
     serve.add_argument("--prefix-caching", action=argparse.BooleanOptionalAction, default=True)
     serve.add_argument("--vocab-mode", choices=("all", "embedding"), default="embedding",
                        help="Compress both vocabulary matrices, or keep the LM head dense")
+    serve.add_argument("--kda-quant", default="mxfp8-audited",
+                       choices=("mxfp8-audited", "mxfp4", "nvfp4", "mxfp8", "bf16"),
+                       help="Experimental: hand KDA projections to vLLM online quantization")
+    serve.add_argument("--mla-quant", default="bf16", choices=("bf16", "nvfp4", "mxfp4", "mxfp8"),
+                       help="Experimental: online-quantize MLA q/o projections (kv_b stays BF16)")
+    serve.add_argument("--extra-quant-targets", default=None,
+                       help="Experimental: extra vLLM online-quantization targets as JSON")
+    serve.add_argument("--draft-lm-head-quant", default=None, choices=("fp8", "nvfp4"),
+                       help="Experimental: quantized drafter copy of the target lm_head")
     serve.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     try:
